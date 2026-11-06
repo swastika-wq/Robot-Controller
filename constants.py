@@ -18,17 +18,17 @@ CV_LOCALIZE_ROBOTS_FIDUCIALS = True
 
 # The fiducial marker indexes for the sandbox perimeter and goals. 
 # Ordering is not important.
-CORNER_FIDUCIALS = [1,4,7,10]
-PALLET_FIDUCIALS = [2, 6, 8, 12]
-ROBOT_FIDUCIALS = [0, 3, 5]
-GOAL_FIDUCIALS = [9,11,15,13,14]
+CORNER_FIDUCIALS = [0,2]
+PALLET_FIDUCIALS = [1]
+ROBOT_FIDUCIALS = [3]
+GOAL_FIDUCIALS = [3]
 
 # Which physical robot corresponds to which ficucial
 # Robot 3 uses fiducial 0, Robot 1 uses fiducial 3
 # Uses same index as ROBOT_FIDUCIALS
-ROBOT_HARDWARE_NUMBERS = [3, 1, 2]
+ROBOT_HARDWARE_NUMBERS = [3]
 
-WEBCAM_ID = 2 # Saral
+WEBCAM_ID = 1 # Saral
 # WEBCAM_ID = 1 # Prithu
 
 CV_VIZ_SCALE = 0.35
@@ -44,7 +44,7 @@ CV_COLOR_LOOKUP = [(165, 165, 110),
                     (103, 191, 150)]
 
 # The physical real world width of the fiducial markers in mm.
-FIDUCIAL_WIDTH_MM = 30 # TODO: Just a guess
+FIDUCIAL_WIDTH_MM = 50 # TODO: Just a guess
 
 CV_SANDBOX_IMAGE_BUFFER_PERCENT = 0.1 # How much extra to scale the image by when cropping the sandbox
 CV_SANDBOX_HEIGHT = 1500 # mm
@@ -91,9 +91,9 @@ def blockingError(errorMsg):
 '''
 Controls Constants
 '''
-wheel_base = 100 # mm # wheelbase is actually 100mm
-half_wheel_base = 50 # mm # wheelbase is actually 100mm
-wheel_radius = 30 # mm
+wheel_base = 95 # mm # wheelbase is actually 100mm
+half_wheel_base = 47.5 # mm # wheelbase is actually 100mm
+wheel_radius = 20 # mm
 tangent_curviness = 1.25 # multiplier for curviness of the spline interpolation
 maxRobotSpeed = 100 #mm/s
 CONTROLS_DEBUG = False

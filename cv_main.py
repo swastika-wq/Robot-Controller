@@ -59,18 +59,21 @@ class CV:
 
     def cv_runLocalizer(self):
         self.latestImageRaw = self._cv_CaptureImage()
-        self.latestSandboxImage = self.cv_fiducial.cv_fiducial_flattenSandboxImage(self.latestImageRaw)
 
         if self.latestImageRaw is None:
             debugPrint("Computer Vision: No Image Captured")
             return
 
+        self.latestSandboxImage = self.cv_fiducial.cv_fiducial_flattenSandboxImage(
+            self.latestImageRaw
+        )
+
         if constants.CV_LOCALIZE_ROBOTS_FIDUCIALS == False:
             self._cv_GenerateRobotPositions(self.latestSandboxImage)
-        
-        # also generates robot positions
-        self.cv_fiducial.cv_fiducial_generatePalletLocations(self.latestSandboxImage)
 
+        self.cv_fiducial.cv_fiducial_generatePalletLocations(
+            self.latestSandboxImage
+        )
 
     def cv_GetRobotPositions(self):
         if constants.CV_LOCALIZE_ROBOTS_FIDUCIALS == False:
@@ -485,7 +488,84 @@ class CV:
         #     debugprint("error in _cv_getrobotaffinetransform")
         #     return none, none, false
 
+# Create one CV object for the controller
+cv_controller = CV()
+cv_initialized = False
 
+
+def controller_demo_cv(robot_index=0):
+    """Returns the selected robot's position: (robot_x, robot_y, robot_theta)
+
+    Returns (None, None, None) if the robot is not detected.
+    """
+    global cv_initialized
+
+    # 1. Initialize vision system once
+    if not cv_initialized:
+        cv_controller.cv_InitComputerVision()
+        cv_initialized = True
+
+    # 2. Process latest frame and fetch results
+    cv_controller.cv_runLocalizer()
+    result = cv_controller.cv_GetRobotPositions()
+
+    if result is None:
+        return None, None, None
+
+    # Unpack if returned as (robot_positions, metadata)
+    if isinstance(result, tuple) and len(result) == 2:
+        robot_positions = result[0]
+    else:
+        robot_positions = result
+
+    if not robot_positions:
+        return None, None, None
+
+    # 3. Retrieve entry for the requested robot index
+    raw_data = None
+    if isinstance(robot_positions, dict):
+        # Match against int, str, or numpy integer keys
+        for k, v in robot_positions.items():
+            try:
+                if int(k) == int(robot_index):
+                    raw_data = v
+                    break
+            except (ValueError, TypeError):
+                continue
+    elif isinstance(robot_positions, (list, tuple)):
+        if 0 <= robot_index < len(robot_positions):
+            raw_data = robot_positions[robot_index]
+
+    if raw_data is None:
+        return None, None, None
+
+    # 4. Extract (x, y, theta) based on structure
+    # Case A: Detailed fiducial output (cx, cy, c0, c1, c2, c3, rvec, tvec)
+    if len(raw_data) >= 6 and isinstance(raw_data[2], (tuple, list, np.ndarray)):
+        cx = float(raw_data[0])
+        cy = float(raw_data[1])
+
+        # Corners: c0 (top-left), c1 (top-right), c2 (bottom-right), c3 (bottom-left)
+        c0 = raw_data[2]
+        c1 = raw_data[3]
+        c2 = raw_data[4]
+        c3 = raw_data[5]
+
+        # Calculate midpoints of front and back edges
+        front_x = (c0[0] + c1[0]) / 2.0
+        front_y = (c0[1] + c1[1]) / 2.0
+        back_x = (c3[0] + c2[0]) / 2.0
+        back_y = (c3[1] + c2[1]) / 2.0
+
+        # Compute heading angle in radians (-pi to +pi)
+        theta = math.atan2(front_y - back_y, front_x - back_x)
+        return cx, cy, float(theta)
+
+    # Case B: Already condensed scalar pose (x, y, theta)
+    if len(raw_data) >= 3 and all(np.isscalar(val) for val in raw_data[:3]):
+        return float(raw_data[0]), float(raw_data[1]), float(raw_data[2])
+
+    return None, None, None
 
 def apply_transformation_matrix(img, transformation_matrix):
     '''

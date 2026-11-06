@@ -45,10 +45,15 @@ class CV_Fiducial:
         if constants.CV_DEBUG:
             image_frame_annotated = image_frame.copy()
 
-        arucoDict = cv.aruco.Dictionary_get(cv.aruco.DICT_4X4_50)
-        arucoParams = cv.aruco.DetectorParameters_create()
-        corner_list, fiducial_ids, _ = cv.aruco.detectMarkers(image_frame, arucoDict, parameters=arucoParams)
+        arucoDict = cv.aruco.getPredefinedDictionary(cv.aruco.DICT_4X4_50)
 
+        arucoParams = cv.aruco.DetectorParameters()
+
+        arucoDetector = cv.aruco.ArucoDetector(
+            arucoDict, arucoParams
+        )
+
+        corner_list, fiducial_ids, _ = arucoDetector.detectMarkers(image_frame)
         if len(corner_list) > 0:
             fiducial_ids = fiducial_ids.flatten()
             for (marker_corner, fiducial_id) in zip(corner_list, fiducial_ids):
@@ -70,13 +75,38 @@ class CV_Fiducial:
 
                 # reserve the extra processing for the corner fiducials
                 if fiducial_id in constants.CORNER_FIDUCIALS:
-                    # estimate the pose of the marker
-                    rvec, tvec, markerPoints = cv.aruco.estimatePoseSingleMarkers(\
-                        marker_corner, \
-                        constants.FIDUCIAL_WIDTH_MM, \
-                        constants.CAMERA_MATRIX, \
-                        constants.DISTORTION_COEFFICIENTS)
-                    
+
+                    # Actual marker width in millimeters
+                    marker_length = float(constants.FIDUCIAL_WIDTH_MM)
+
+                    half_length = marker_length / 2.0
+
+                    # Define the four physical corners of the ArUco marker
+                    marker_object_points = np.array([
+                        [-half_length,  half_length, 0],
+                        [ half_length,  half_length, 0],
+                        [ half_length, -half_length, 0],
+                        [-half_length, -half_length, 0]
+                    ], dtype=np.float32)
+
+                    # Four detected image corners
+                    marker_image_points = np.asarray(
+                        marker_corner, dtype=np.float32
+                    ).reshape(4, 2)
+
+                    # Estimate marker position and orientation
+                    success, rvec, tvec = cv.solvePnP(
+                        marker_object_points,
+                        marker_image_points,
+                        constants.CAMERA_MATRIX,
+                        constants.DISTORTION_COEFFICIENTS,
+                        flags=cv.SOLVEPNP_IPPE_SQUARE
+                    )
+
+                    if not success:
+                        print("Could not estimate marker pose:", fiducial_id)
+                        continue
+
                     rvec = rvec.flatten()
                     tvec = tvec.flatten()
                     
@@ -105,10 +135,9 @@ class CV_Fiducial:
     '''
     def cv_fiducial_generatePalletLocations(self, sandbox_image):
 
-        arucoDict = cv.aruco.Dictionary_get(cv.aruco.DICT_4X4_50)
-        arucoParams = cv.aruco.DetectorParameters_create()
+        arucoDict = cv.aruco.getPredefinedDictionary(cv.aruco.DICT_4X4_50)
+        arucoParams = cv.aruco.DetectorParameters()
         corner_list, fiducial_ids, _ = cv.aruco.detectMarkers(sandbox_image, arucoDict, parameters=arucoParams)
-
         # debugPrint("Fiducial IDs detected in field: " + str(fiducial_ids))
 
         if len(corner_list) > 0:

@@ -36,7 +36,7 @@ const double NO_TURN_THRESH = 4.0;
 const double PALLET_WAIT_TIME = 3.0;
 const double PALLET_RUNWAY_SLOWDOWN_FACTOR = 3.0;
 
-const double GOAL_THETA_TOLERANCE = M_PI / 8.0;
+const double GOAL_THETA_TOLERANCE = 3.14159265358979323846 / 8.0;
 
 const bool USE_HEURISTIC = true;
 

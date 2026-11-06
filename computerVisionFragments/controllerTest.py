@@ -1,5 +1,5 @@
 from tkinter import N
-from KumpooterBision import controller_demo_cv
+from cv_main import controller_demo_cv
 import numpy as np
 import time
 import math
@@ -15,9 +15,9 @@ target_x = None
 target_y = None
 target_theta = None
 last_position_time = time.time()
-wheel_base = 100 # mm # wheelbase is actually 100mm
-half_wheel_base = 50 # mm # wheelbase is actually 100mm
-wheel_radius = 30 # mm
+wheel_base = 95 # mm # wheelbase is actually 100mm
+half_wheel_base = 47.5 # mm # wheelbase is actually 100mm
+wheel_radius = 20 # mm
 feed_forward_velocity = 50 # mm/as
 feed_forward_omega = 0 # radians
 
