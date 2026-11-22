@@ -1,6 +1,6 @@
 import time
 import math
-from cv_main import controller_demo_cv
+from cv_main import controller_demo_cv, stopCamera
 
 print("Starting camera test...")
 

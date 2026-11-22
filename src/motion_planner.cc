@@ -31,11 +31,11 @@ void MotionPlanner::set_start(std::vector<double> start)
     // clamp the theta to be between 0 and 2pi
     if (this->start[2] < 0)
     {
-        this->start[2] += 2 * M_PI;
+        this->start[2] += 2 * PI_VALUE;
     }
-    else if (this->start[2] > 2 * M_PI)
+    else if (this->start[2] > 2 * PI_VALUE)
     {
-        this->start[2] -= 2 * M_PI;
+        this->start[2] -= 2 * PI_VALUE;
     }
 }
 
@@ -48,20 +48,20 @@ void MotionPlanner::set_goals(std::vector<double> goals)
     // clamp the theta to be between 0 and 2pi
     if (this->pallet_goal[2] < 0)
     {
-        this->pallet_goal[2] += 2 * M_PI;
+        this->pallet_goal[2] += 2 * PI_VALUE;
     }
-    else if (this->pallet_goal[2] > 2 * M_PI)
+    else if (this->pallet_goal[2] > 2 * PI_VALUE)
     {
-        this->pallet_goal[2] -= 2 * M_PI;
+        this->pallet_goal[2] -= 2 * PI_VALUE;
     }
 
     if (this->dropoff_goal[2] < 0)
     {
-        this->dropoff_goal[2] += 2 * M_PI;
+        this->dropoff_goal[2] += 2 * PI_VALUE;
     }
-    else if (this->dropoff_goal[2] > 2 * M_PI)
+    else if (this->dropoff_goal[2] > 2 * PI_VALUE)
     {
-        this->dropoff_goal[2] -= 2 * M_PI;
+        this->dropoff_goal[2] -= 2 * PI_VALUE;
     }
 }
 
@@ -100,15 +100,15 @@ std::vector<Node *> MotionPlanner::get_neighbors(Node *curr_node, bool is_pallet
     // Normalize theta to be between 0 and 2pi
     if (theta < 0)
     {
-        theta += 2 * M_PI;
+        theta += 2 * PI_VALUE;
     }
-    else if (theta > 2 * M_PI)
+    else if (theta > 2 * PI_VALUE)
     {
-        theta -= 2 * M_PI;
+        theta -= 2 * PI_VALUE;
     }
 
     // Clamp the theta to one of 8 directions
-    int dir = (int)floor(theta / (M_PI / 4));
+    int dir = (int)floor(theta / (PI_VALUE / 4));
 
     // Get the list of dx, dy, and theta for the neighbors
     std::vector<std::vector<double>> neighbor_dxdythetadtimecosts = this->angle_to_dxdythetadtimecosts[dir];
@@ -121,7 +121,7 @@ std::vector<Node *> MotionPlanner::get_neighbors(Node *curr_node, bool is_pallet
             // if the robot is not at the pallet goal and not current rotation, then it can rotate in place
             if (i != dir)
             {
-                neighbor_dxdythetadtimecosts.push_back({0, 0, i * M_PI / 8, TURN_TIME_STEP, IN_PLACE_TURN_COST});
+                neighbor_dxdythetadtimecosts.push_back({0, 0, i * PI_VALUE / 8, TURN_TIME_STEP, IN_PLACE_TURN_COST});
             }
         }
     }

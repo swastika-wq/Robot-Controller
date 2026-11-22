@@ -6,9 +6,7 @@ Be very careful with the cordinate system since computer vision corrdinate syste
 is different from the robot coordinate system.
 '''
 
-from dis import code_info
-from distutils.log import debug
-from turtle import position
+import os
 import cv2 as cv
 import numpy as np
 import time 
@@ -17,24 +15,68 @@ import constants
 from constants import debugPrint
 from sklearn.cluster import KMeans
 import matplotlib.pyplot as plt
-import pandas as pd
 import threading
 
     
 
 cvImage = None
-def updateImage():
-    global cvImage
-    cap = cv.VideoCapture(constants.WEBCAM_ID)
-    print("Thread created")
-    while(True):
-        ret, frame = cap.read()
-        cvImage = frame
+_camera = None
+_camera_thread = None
+_camera_stop = threading.Event()
+_camera_lock = threading.Lock()
 
-thread = threading.Thread(target=updateImage, args=())
-thread.start()
-print("Going to sleep")
-time.sleep(5)
+def updateImage():
+    """Capture frames in a background thread; started explicitly, never at import time."""
+    global cvImage, _camera
+    backends = (cv.CAP_DSHOW, cv.CAP_MSMF, cv.CAP_ANY) if os.name == "nt" else (cv.CAP_ANY,)
+    cap = None
+    for backend in backends:
+        candidate = cv.VideoCapture(constants.WEBCAM_ID, backend)
+        if candidate.isOpened():
+            cap = candidate
+            cap.set(cv.CAP_PROP_FRAME_WIDTH, 1920)
+            cap.set(cv.CAP_PROP_FRAME_HEIGHT, 1080)
+            cap.set(cv.CAP_PROP_AUTOFOCUS, 1)
+            break
+        candidate.release()
+    if cap is None:
+        raise RuntimeError(
+            f"Could not open camera index {constants.WEBCAM_ID}. "
+            "Check ROBOT_CAMERA_INDEX and close other camera applications."
+        )
+    with _camera_lock:
+        _camera = cap
+    while not _camera_stop.is_set():
+        ret, frame = cap.read()
+        if ret and frame is not None:
+            cvImage = frame
+        else:
+            time.sleep(0.02)
+    cap.release()
+    with _camera_lock:
+        _camera = None
+
+def startCamera(timeout=10.0):
+    global _camera_thread
+    if _camera_thread is None or not _camera_thread.is_alive():
+        global cvImage
+        cvImage = None
+        _camera_stop.clear()
+        _camera_thread = threading.Thread(target=updateImage, daemon=True)
+        _camera_thread.start()
+    deadline = time.monotonic() + timeout
+    while cvImage is None and time.monotonic() < deadline:
+        if _camera_thread is not None and not _camera_thread.is_alive():
+            raise RuntimeError("Camera capture thread stopped before receiving a frame")
+        time.sleep(0.05)
+    if cvImage is None:
+        stopCamera()
+        raise TimeoutError("Timed out waiting for the first camera frame")
+
+def stopCamera():
+    _camera_stop.set()
+    if _camera_thread is not None and _camera_thread.is_alive():
+        _camera_thread.join(timeout=2.0)
 
 class CV:
     def __init__(self):
@@ -62,6 +104,7 @@ class CV:
 
         if self.latestImageRaw is None:
             debugPrint("Computer Vision: No Image Captured")
+            self.cv_fiducial.cv_fiducial_markerDict.clear()
             return
 
         self.latestSandboxImage = self.cv_fiducial.cv_fiducial_flattenSandboxImage(
@@ -92,8 +135,31 @@ class CV:
         return self.cv_fiducial.cv_fiducial_getGoalPositions()
 
     def cv_InitComputerVision(self):
-        # Initialize the computer vision
-        self.latestSandboxImage = self.cv_fiducial.cv_fiducial_setupSandbox(self._cv_CaptureImage())
+        constants.validate_fiducial_config()
+        # Initialize the computer vision from fresh frames. Do not loop forever
+        # on one stale frame if the camera is pointed away from the field.
+        if len(constants.CORNER_FIDUCIALS) != 4:
+            raise ValueError(
+                "Set all four sandbox perimeter IDs in constants.CORNER_FIDUCIALS; "
+                f"current value: {constants.CORNER_FIDUCIALS}"
+            )
+
+        deadline = time.monotonic() + 15.0
+        last_detected = []
+        while time.monotonic() < deadline:
+            frame = self._cv_CaptureImage()
+            self.latestSandboxImage = self.cv_fiducial.cv_fiducial_setupSandbox(frame)
+            if self.latestSandboxImage is not None:
+                break
+            last_detected = sorted(
+                int(marker_id) for marker_id in self.cv_fiducial.cv_fiducial_cornerMarkerDict
+            )
+            time.sleep(0.2)
+        else:
+            raise TimeoutError(
+                "Could not detect all configured sandbox corners. "
+                f"Required IDs: {constants.CORNER_FIDUCIALS}; last detected IDs: {last_detected}"
+            )
 
         print("Computer Vision Field Ready")
 
@@ -271,10 +337,9 @@ class CV:
 
 
     def _cv_CaptureImage(self):
-        while (cvImage is None):
-            print("Waiting on image")
-            time.sleep(0.1)
-        return cvImage
+        startCamera()
+        frame = cvImage
+        return None if frame is None else frame.copy()
         # if constants.CV_USE_CAMERA == False:
         #     image = cv.imread(constants.CV_DEBUG_IMAGE_PATH)
         #     cv.imshow("Source Image", image)

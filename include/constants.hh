@@ -15,6 +15,7 @@
 #define CONSTANTS_HH
 
 // Constants for the map
+constexpr double PI_VALUE = 3.14159265358979323846;
 const double H_VALUE_WEIGHT = 1;
 const double G_VALUE_WEIGHT = 1;
 const int ROBOT_FOOTPRINT_RADIUS = 6;

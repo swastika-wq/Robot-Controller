@@ -4,6 +4,7 @@
 #include <stdlib.h>
 #include <string>
 #include <algorithm>
+#include <functional>
 #include <constants.hh>
 
 class Node

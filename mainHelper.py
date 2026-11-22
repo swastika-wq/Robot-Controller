@@ -28,14 +28,15 @@ def _Main_robotVelSafetyFilter(velLeftPWM, velRightPWM):
 
     # calculate the scaling such that the faster motor is clamped to the max speed
     # and the slower motor is scaled down by the same ratio without loss in proportion
-    scale = 1
-    scale = min(scale, constants.CONTROLS_MAX_PWM_OFFSET / leftSpeed)
-    scale = min(scale, constants.CONTROLS_MAX_PWM_OFFSET / rightSpeed)
+    scale = 1.0
+    if leftSpeed > 0:
+        scale = min(scale, constants.CONTROLS_MAX_PWM_OFFSET / leftSpeed)
+    if rightSpeed > 0:
+        scale = min(scale, constants.CONTROLS_MAX_PWM_OFFSET / rightSpeed)
 
-
-    #### Apply scaling factor to PWM ####
-    diffRight = rightPWM - constants.CONTROLS_MAX_PWM_OFFSET
-    diffLeft = leftPWM - constants.CONTROLS_MAX_PWM_OFFSET
+    # Scale around the neutral PWM value, not around the maximum offset.
+    diffRight = rightPWM - 90
+    diffLeft = leftPWM - 90
 
     rightPWM = int(90 + (diffRight * scale))
     leftPWM = int(90 + (diffLeft * scale))
@@ -68,21 +69,20 @@ async def _Main_SendOneRobotControl(session, robotId, velLeftLinear, velRightLin
 
     leftPWM, rightPWM = _Main_robotVelSafetyFilter(leftPWM, rightPWM)
 
-    # TODO: change robot url
-    robot_url = "http://parrot-robot1.wifi.local.cmu.edu"
-    robot_url = "http://192.168.2.10"
+    hardware_number = constants.ROBOT_HARDWARE_NUMBERS[robotId]
+    robot_url = constants.get_robot_base_url(hardware_number)
     
     if (electromagnet_command != constants.ELECTROMAGNET_DONT_SEND):
         emJson = {"dtype": "pallet",
                 "power": (1 if electromagnet_command == constants.ELECTROMAGNET_ENABLE else 0)}
-        async with session.post(robot_url, data=emJson) as resp:
+        async with session.post(robot_url, data=emJson, timeout=constants.ROBOT_REQUEST_TIMEOUT_S) as resp:
             pass
 
     servoJson = {"dtype": "speed", 
                 "servo1": int(leftPWM),
                 "servo2": int(rightPWM)
             }
-    async with session.post(robot_url, data=servoJson) as resp:
+    async with session.post(robot_url, data=servoJson, timeout=constants.ROBOT_REQUEST_TIMEOUT_S) as resp:
         pass
 
 async def Main_SendRobotControls(robotCommands):

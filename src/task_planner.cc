@@ -10,6 +10,7 @@
  */
 
 #include "task_planner.hh"
+#include <algorithm>
 #include "constants.hh"
 
 TaskPlanner::TaskPlanner(int num_robots)

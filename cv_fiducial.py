@@ -1,20 +1,13 @@
-'''
-'''
-from dis import code_info
-from email.mime import image
 import math
-from tkinter import E
-from turtle import position
-from unicodedata import name
 import cv2 as cv
 import numpy as np
 import os
-import time 
+import time
 import constants
 from constants import debugPrint
 
-# cap = cv.VideoCapture(0)
 debug = True
+
 
 class CV_Fiducial:
     def __init__(self):
@@ -25,11 +18,36 @@ class CV_Fiducial:
         self.sandbox_height_mm = None
         self.sandbox_width_mm = None
 
+    def _build_aruco_detector(self):
+        arucoDict = cv.aruco.getPredefinedDictionary(cv.aruco.DICT_4X4_50)
+        arucoParams = cv.aruco.DetectorParameters()
+
+        # Widen adaptive thresholding to handle uneven room lighting and shadows
+        arucoParams.adaptiveThreshWinSizeMin = 3
+        arucoParams.adaptiveThreshWinSizeMax = 53
+        arucoParams.adaptiveThreshWinSizeStep = 4
+
+        # Allow smaller markers at the far edges of the sandbox
+        arucoParams.minMarkerPerimeterRate = 0.015
+        arucoParams.maxMarkerPerimeterRate = 4.0
+
+        # Relax polygonal approximation & perspective distortion tolerances
+        arucoParams.polygonalApproxAccuracyRate = 0.08
+        arucoParams.perspectiveRemoveIgnoredMarginPerCell = 0.15
+
+        # Refine corner accuracy for cleaner homography warping
+        arucoParams.cornerRefinementMethod = cv.aruco.CORNER_REFINE_SUBPIX
+
+        return cv.aruco.ArucoDetector(arucoDict, arucoParams)
+
     def cv_fiducial_setupSandbox(self, image_frame):
-        # Find the sandbox corner fiducials's pose
-        while(self._cv_fiducial_detectSandboxCorners(image_frame) == False):
-            print("No sandbox corners detected.")
-            time.sleep(1)
+        if len(constants.CORNER_FIDUCIALS) != 4:
+            raise ValueError(
+                "CORNER_FIDUCIALS must contain exactly four marker IDs; "
+                f"configured: {constants.CORNER_FIDUCIALS}"
+            )
+        if not self._cv_fiducial_detectSandboxCorners(image_frame):
+            return None
 
         sandboxImage = self.cv_fiducial_flattenSandboxImage(image_frame)
 
@@ -39,29 +57,19 @@ class CV_Fiducial:
 
         return sandboxImage
 
-
-
     def _cv_fiducial_detectSandboxCorners(self, image_frame):
-        if constants.CV_DEBUG:
-            image_frame_annotated = image_frame.copy()
+        self.cv_fiducial_cornerMarkerDict.clear()
+        image_frame_annotated = image_frame.copy() if constants.CV_DEBUG else None
 
-        arucoDict = cv.aruco.getPredefinedDictionary(cv.aruco.DICT_4X4_50)
-
-        arucoParams = cv.aruco.DetectorParameters()
-
-        arucoDetector = cv.aruco.ArucoDetector(
-            arucoDict, arucoParams
-        )
-
+        arucoDetector = self._build_aruco_detector()
         corner_list, fiducial_ids, _ = arucoDetector.detectMarkers(image_frame)
+
         if len(corner_list) > 0:
             fiducial_ids = fiducial_ids.flatten()
             for (marker_corner, fiducial_id) in zip(corner_list, fiducial_ids):
-                # extract the marker corners (which are always returned in
-                # top-left, top-right, bottom-right, and bottom-left order)
-                corner_list = marker_corner.reshape((4, 2))
-                (topLeft, topRight, bottomRight, bottomLeft) = corner_list
-                # convert each of the (x, y)-coordinate pairs to integers
+                corner_pts = marker_corner.reshape((4, 2))
+                (topLeft, topRight, bottomRight, bottomLeft) = corner_pts
+
                 topRight = (int(topRight[0]), int(topRight[1]))
                 bottomRight = (int(bottomRight[0]), int(bottomRight[1]))
                 bottomLeft = (int(bottomLeft[0]), int(bottomLeft[1]))
@@ -73,15 +81,10 @@ class CV_Fiducial:
                 rvec = None
                 tvec = None
 
-                # reserve the extra processing for the corner fiducials
                 if fiducial_id in constants.CORNER_FIDUCIALS:
-
-                    # Actual marker width in millimeters
                     marker_length = float(constants.FIDUCIAL_WIDTH_MM)
-
                     half_length = marker_length / 2.0
 
-                    # Define the four physical corners of the ArUco marker
                     marker_object_points = np.array([
                         [-half_length,  half_length, 0],
                         [ half_length,  half_length, 0],
@@ -89,12 +92,10 @@ class CV_Fiducial:
                         [-half_length, -half_length, 0]
                     ], dtype=np.float32)
 
-                    # Four detected image corners
                     marker_image_points = np.asarray(
                         marker_corner, dtype=np.float32
                     ).reshape(4, 2)
 
-                    # Estimate marker position and orientation
                     success, rvec, tvec = cv.solvePnP(
                         marker_object_points,
                         marker_image_points,
@@ -109,45 +110,40 @@ class CV_Fiducial:
 
                     rvec = rvec.flatten()
                     tvec = tvec.flatten()
-                    
-                    # debugPrint("Fiducial ID, rvec: " + str(fiducial_id) + ", " + ", " + str(rvec))
 
-                    # if constants.CV_DEBUG:
-                    #     # cv.aruco.drawDetectedMarkers(image_frame_annotated, corner_list)
-                    #     cv.drawFrameAxes(image_frame_annotated, constants.CAMERA_MATRIX, constants.DISTORTION_COEFFICIENTS, rvec, tvec, 20)
-                
-                self.cv_fiducial_cornerMarkerDict[fiducial_id] = (centerX, centerY, topLeft, topRight, bottomRight, bottomLeft, rvec, tvec)
-
+                self.cv_fiducial_cornerMarkerDict[fiducial_id] = (
+                    centerX, centerY, topLeft, topRight, bottomRight, bottomLeft, rvec, tvec
+                )
         else:
             return False
 
-        if constants.CV_DEBUG:
+        if constants.CV_DEBUG and image_frame_annotated is not None:
             for fiducial_id in self.cv_fiducial_cornerMarkerDict.keys():
                 cv.circle(image_frame_annotated, self.cv_fiducial_cornerMarkerDict[fiducial_id][0:2], 4, (0, 0, 255), -1)
             cv.imshow("Corner Pose", image_frame_annotated)
             cv.waitKey(0)
 
-        return True
-        
+        return set(constants.CORNER_FIDUCIALS).issubset(self.cv_fiducial_cornerMarkerDict.keys())
 
-    ''' 
-    This function returns the fiducial locations in the image.
-    '''
     def cv_fiducial_generatePalletLocations(self, sandbox_image):
+        self.cv_fiducial_markerDict.clear()
 
-        arucoDict = cv.aruco.getPredefinedDictionary(cv.aruco.DICT_4X4_50)
-        arucoParams = cv.aruco.DetectorParameters()
-        corner_list, fiducial_ids, _ = cv.aruco.detectMarkers(sandbox_image, arucoDict, parameters=arucoParams)
-        # debugPrint("Fiducial IDs detected in field: " + str(fiducial_ids))
+        arucoDetector = self._build_aruco_detector()
+        corner_list, fiducial_ids, _ = arucoDetector.detectMarkers(sandbox_image)
+
+        detected_in_sandbox = [] if fiducial_ids is None else sorted(int(i) for i in fiducial_ids.flatten())
+        print("IDs detected inside flattened sandbox:", detected_in_sandbox)
+
+        if not any(rid in detected_in_sandbox for rid in constants.ROBOT_FIDUCIALS):
+            cv.imwrite("debug_sandbox_warped.jpg", sandbox_image)
+            print("Saved debug_sandbox_warped.jpg — open this image to inspect the warped field.")
 
         if len(corner_list) > 0:
             fiducial_ids = fiducial_ids.flatten()
             for (marker_corner, fiducial_id) in zip(corner_list, fiducial_ids):
-                # extract the marker corners (which are always returned in
-                # top-left, top-right, bottom-right, and bottom-left order)
-                corner_list = marker_corner.reshape((4, 2))
-                (topLeft, topRight, bottomRight, bottomLeft) = corner_list
-                # convert each of the (x, y)-coordinate pairs to integers
+                corner_pts = marker_corner.reshape((4, 2))
+                (topLeft, topRight, bottomRight, bottomLeft) = corner_pts
+
                 topRight = (int(topRight[0]), int(topRight[1]))
                 bottomRight = (int(bottomRight[0]), int(bottomRight[1]))
                 bottomLeft = (int(bottomLeft[0]), int(bottomLeft[1]))
@@ -156,73 +152,53 @@ class CV_Fiducial:
                 centerX = int((topLeft[0] + bottomRight[0]) / 2.0)
                 centerY = int((topLeft[1] + bottomRight[1]) / 2.0)
 
-                orientation = None
-                # Use the fiducial corners to determine the orientation of the robot
                 orientation = math.atan2(topLeft[1] - bottomLeft[1], topLeft[0] - bottomLeft[0])
-                orientation += math.pi/2
+                orientation += math.pi / 2
                 orientation = math.atan2(math.sin(orientation), math.cos(orientation))
-                orientation = orientation * -1 # negate the angle to make it match the robot's coordinate system
+                orientation = orientation * -1
 
-                # shift the pallets back by a constant amount to account for the robot's offset from the center of the pallet
                 if fiducial_id in constants.PALLET_FIDUCIALS:
                     centerX = centerX - (constants.CV_PALLET_CENTER_OFFSET * math.cos(orientation))
                     centerY = centerY + (constants.CV_PALLET_CENTER_OFFSET * math.sin(orientation))
-                    
+
                 if fiducial_id in constants.GOAL_FIDUCIALS:
                     centerX = centerX - (constants.CV_GOAL_CENTER_OFFSET * math.cos(orientation))
                     centerY = centerY + (constants.CV_GOAL_CENTER_OFFSET * math.sin(orientation))
 
-                # reserve the extra processing for the robot fiducials
-                if fiducial_id in constants.ROBOT_FIDUCIALS and constants.CV_LOCALIZE_ROBOTS_FIDUCIALS:
-                    # estimate the pose of the marker
-                    rvec, tvec, markerPoints = cv.aruco.estimatePoseSingleMarkers(\
-                        marker_corner, \
-                        constants.FIDUCIAL_WIDTH_MM, \
-                        constants.CAMERA_MATRIX, \
-                        constants.DISTORTION_COEFFICIENTS)
-                    
+                self.cv_fiducial_markerDict[fiducial_id] = (
+                    centerX, centerY, topLeft, topRight, bottomRight, bottomLeft, orientation
+                )
 
-                    rvec = rvec.flatten()
-                    tvec = tvec.flatten()
-
-                    rotMat = cv.Rodrigues(rvec)[0]
-                    rot = math.atan2(rotMat[1,0], rotMat[0,0])
-                    
-                    if constants.CV_DEBUG:
-                        # cv.aruco.drawDetectedMarkers(image_frame_annotated, corner_list)
-                        cv.drawFrameAxes(sandbox_image, constants.CAMERA_MATRIX, constants.DISTORTION_COEFFICIENTS, rvec, tvec, 20)
-                
-                
-                self.cv_fiducial_markerDict[fiducial_id] = (centerX, centerY, topLeft, topRight, bottomRight, bottomLeft, orientation)
-
-    '''
-    This function finds the correct fiducial locations and returns them in the correct order.
-
-    2 of the corners maximize and minimize their x,y values respectively.
-    The other 2 corners only have 1 value that is either the max or min.
-    This simple logic is used to sort the fiducials into the correct order.
-    '''
     def _cv_fiducial_findCornerFiducialOrdering(self):
         cornerFiducialIDs = constants.CORNER_FIDUCIALS
         unsortedCornerFiducialCenters = []
         unsortedCornerFiducialCenterIDs = []
-        
-        # Get information about the corner fiducials.
+
+        if len(cornerFiducialIDs) != 4:
+            raise ValueError(
+                "Sandbox homography requires four configured corner marker IDs; "
+                f"configured: {cornerFiducialIDs}"
+            )
+
+        missing = [
+            fiducial_id for fiducial_id in cornerFiducialIDs
+            if fiducial_id not in self.cv_fiducial_cornerMarkerDict
+        ]
+        if missing:
+            detected = sorted(int(marker_id) for marker_id in self.cv_fiducial_cornerMarkerDict)
+            raise RuntimeError(
+                f"Missing sandbox corner marker IDs {missing}; detected IDs: {detected}"
+            )
+
         for fiducialID in cornerFiducialIDs:
-            if fiducialID in self.cv_fiducial_cornerMarkerDict.keys():
-                unsortedCornerFiducialCenters.append(self.cv_fiducial_cornerMarkerDict[fiducialID][0:2])
-                unsortedCornerFiducialCenterIDs.append(fiducialID)
-            else:
-                print(self.cv_fiducial_cornerMarkerDict)
-                constants.blockingError("Error, Sandbox corner fiducial not found." + str(fiducialID))
-        
-        # Get the min and max fiducials since those are easy
+            unsortedCornerFiducialCenters.append(self.cv_fiducial_cornerMarkerDict[fiducialID][0:2])
+            unsortedCornerFiducialCenterIDs.append(fiducialID)
+
         top_left = min(unsortedCornerFiducialCenters, key=lambda x: x[0] + x[1])
         top_right = max(unsortedCornerFiducialCenters, key=lambda x: x[0] - x[1])
         bottom_right = max(unsortedCornerFiducialCenters, key=lambda x: x[0] + x[1])
         bottom_left = min(unsortedCornerFiducialCenters, key=lambda x: x[0] - x[1])
 
-        # get the appropriate fiducial ID for each corner
         top_left_id = unsortedCornerFiducialCenterIDs[unsortedCornerFiducialCenters.index(top_left)]
         top_right_id = unsortedCornerFiducialCenterIDs[unsortedCornerFiducialCenters.index(top_right)]
         bottom_right_id = unsortedCornerFiducialCenterIDs[unsortedCornerFiducialCenters.index(bottom_right)]
@@ -230,14 +206,11 @@ class CV_Fiducial:
 
         return top_left_id, top_right_id, bottom_left_id, bottom_right_id
 
-    def cv_fiducial_flattenSandboxImage(self, image_frame, height = constants.CV_SANDBOX_WIDTH, width = constants.CV_SANDBOX_HEIGHT):
-        
-        # override after initial sandbox size is found
-        if (self.sandbox_width_mm != None and self.sandbox_height_mm != None):
+    def cv_fiducial_flattenSandboxImage(self, image_frame, height=constants.CV_SANDBOX_WIDTH, width=constants.CV_SANDBOX_HEIGHT):
+        if self.sandbox_width_mm is not None and self.sandbox_height_mm is not None:
             height = int(self.sandbox_height_mm)
             width = int(self.sandbox_width_mm)
 
-        # add a bit of a buffer to the sandbox size
         buffer_pixels_height = int(height * constants.CV_SANDBOX_IMAGE_BUFFER_PERCENT / 2)
         buffer_pixels_width = int(width * constants.CV_SANDBOX_IMAGE_BUFFER_PERCENT / 2)
 
@@ -245,19 +218,24 @@ class CV_Fiducial:
             [buffer_pixels_height, buffer_pixels_width],
             [height - 1 + buffer_pixels_height, buffer_pixels_width],
             [height - 1 + buffer_pixels_height, width - 1 + buffer_pixels_width],
-            [buffer_pixels_height, width - 1 + buffer_pixels_width]], dtype = "float32")
-        
-        # get fiducials in the right order
+            [buffer_pixels_height, width - 1 + buffer_pixels_width]
+        ], dtype="float32")
+
         top_left_id, top_right_id, bottom_left_id, bottom_right_id = self._cv_fiducial_findCornerFiducialOrdering()
 
         fiducial_corners = np.array([
             self.cv_fiducial_cornerMarkerDict[top_left_id][0:2],
             self.cv_fiducial_cornerMarkerDict[top_right_id][0:2],
             self.cv_fiducial_cornerMarkerDict[bottom_right_id][0:2],
-            self.cv_fiducial_cornerMarkerDict[bottom_left_id][0:2]], dtype = "float32")
+            self.cv_fiducial_cornerMarkerDict[bottom_left_id][0:2]
+        ], dtype="float32")
 
         M = cv.getPerspectiveTransform(fiducial_corners, destination_corners)
-        sandbox_image = cv.warpPerspective(image_frame, M, (height + (buffer_pixels_height * 2), width + (buffer_pixels_width * 2)))
+        sandbox_image = cv.warpPerspective(
+            image_frame,
+            M,
+            (height + (buffer_pixels_height * 2), width + (buffer_pixels_width * 2))
+        )
 
         return sandbox_image
 
@@ -265,25 +243,22 @@ class CV_Fiducial:
         goalFiducialIDs = constants.GOAL_FIDUCIALS
         foundGoalFiducialIDs = []
 
-        # Find and pack the found pallets from the possible pallet fiducials
         for fiducialID in goalFiducialIDs:
             if fiducialID in self.cv_fiducial_markerDict.keys():
                 pose = list(self.cv_fiducial_markerDict[fiducialID][0:2]) + [self.cv_fiducial_markerDict[fiducialID][6]]
                 foundGoalFiducialIDs.append(pose)
-        
-        return foundGoalFiducialIDs
 
+        return foundGoalFiducialIDs
 
     def cv_fiducial_getPalletPositions(self):
         palletFiducialIDs = constants.PALLET_FIDUCIALS
         foundPalletFiducialIDs = []
 
-        # Find and pack the found pallets from the possible pallet fiducials
         for fiducialID in palletFiducialIDs:
             if fiducialID in self.cv_fiducial_markerDict.keys():
                 pose = list(self.cv_fiducial_markerDict[fiducialID][0:2]) + [self.cv_fiducial_markerDict[fiducialID][6]]
                 foundPalletFiducialIDs.append(pose)
-        
+
         return foundPalletFiducialIDs
 
     def cv_fiducial_getRobotPositions(self):
