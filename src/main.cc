@@ -1,168 +1,152 @@
-/**
- * @file main.cc
- * @author Prithu Pareek (ppareek@andrew.cmu.edu)
- * @brief
- * @version 0.1
- * @date 2022-09-30
- *
- * @copyright Copyright (c) 2022
- *
- */
 
 #include <iostream>
+#include <vector>
+#include <memory>
+#include <cmath>
+#include <stdexcept>
+#include <algorithm>
+#include <string>
+
 #include "planner.hh"
-#include <chrono>
+#include "constants.hh"
+
 #include <pybind11/pybind11.h>
 #include <pybind11/stl.h>
 
-// Function to generate a dummy map discretized in 10mm cells, takes in the map length and width in meters. Take in pallet positions (x,y, theta) and block off a 10mm radius around the pallets in the map.
-// (x,y) are in mm.
-std::vector<std::vector<int>> generate_map(int map_length_mm, int map_width_mm, std::vector<std::vector<double>> pallet_poses)
-{
+namespace py = pybind11;
 
-    // Initialize map
-    std::vector<std::vector<int>> map(map_length_mm / 10, std::vector<int>(map_width_mm / 10, 0));
+// Map resolution: 10 mm per cell
+constexpr int CELL_SIZE_MM = 10;
 
-    // Block off pallet positions
-    for (auto &p : pallet_poses)
-    {
-        int x = p[0] / 10;
-        int y = p[1] / 10;
-        int theta = p[2];
+// Global planner instance
+static std::unique_ptr<Planner> planner;
+static int planner_robot_count = 0;
 
-        // Block off 10mm radius around pallet
-        for (int i = -1; i <= 1; i++)
-        {
-            for (int j = -1; j <= 1; j++)
-            {
-                map[x + i][y + j] = 1;
-            }
+
+// --------------------------------------------------
+// Validate a robot or goal pose
+// Pose format: [x_mm, y_mm, theta_rad]
+// --------------------------------------------------
+void validate_pose(
+    const std::vector<double>& pose,
+    const std::string& name
+) {
+    if (pose.size() != 3) {
+        throw std::invalid_argument(
+            name + " must contain exactly 3 values: [x, y, theta]"
+        );
+    }
+
+    for (double value : pose) {
+        if (!std::isfinite(value)) {
+            throw std::invalid_argument(
+                name + " contains an invalid number"
+            );
         }
     }
+}
+
+
+// --------------------------------------------------
+// Generate an empty map
+// 0 = free space
+// 1 = obstacle
+//
+// Map dimensions are provided in millimeters.
+// --------------------------------------------------
+std::vector<std::vector<int>> generate_map(
+    double map_length_mm,
+    double map_width_mm
+) {
+    if (map_length_mm <= 0 || map_width_mm <= 0) {
+        throw std::invalid_argument(
+            "Map dimensions must be positive"
+        );
+    }
+
+    if (
+        std::fmod(map_length_mm, CELL_SIZE_MM) != 0 ||
+        std::fmod(map_width_mm, CELL_SIZE_MM) != 0
+    ) {
+        throw std::invalid_argument(
+            "Map dimensions must be multiples of 10 mm"
+        );
+    }
+
+    int map_x = static_cast<int>(
+        map_length_mm / CELL_SIZE_MM
+    );
+
+    int map_y = static_cast<int>(
+        map_width_mm / CELL_SIZE_MM
+    );
+
+    // Initially, the entire map is free space.
+    std::vector<std::vector<int>> map(
+        map_x,
+        std::vector<int>(map_y, 0)
+    );
 
     return map;
 }
 
-// Function to print the map. Map is x by y, where x is the length and y is the width.
-void print_map(std::vector<std::vector<int>> map)
-{
-    for (int y = 0; y < map[0].size(); y++)
-    {
-        for (int x = 0; x < map.size(); x++)
-        {
-            std::cout << map[x][y] << " ";
-        }
-        std::cout << std::endl;
-    }
-}
 
-// Function to visualize the planned paths for each robot. Takes in the map, the robot paths, and the pallet positions.
-// Color the pallets red, the robot paths blue, and the free space green.
-void visualize_paths(std::vector<std::vector<int>> map, std::vector<std::vector<std::vector<double>>> robot_paths, std::vector<std::vector<double>> pallet_poses)
-{
-    // Initialize map
-    std::vector<std::vector<int>> map_visual(map.size(), std::vector<int>(map[0].size(), -2));
+// --------------------------------------------------
+// Verify paths of multiple robots
+//
+// Checks whether two robots come too close to each
+// other at approximately the same time.
+//
+// Path format:
+// [x_mm, y_mm, theta_rad, time, tag]
+//
+// tag:
+// 0 = normal movement
+// 2 = destination
+// --------------------------------------------------
+bool verify_paths(
+    const std::vector<std::vector<std::vector<double>>>& paths
+) {
+    const double minimum_distance =
+        2.0 * ROBOT_FOOTPRINT_RADIUS * CELL_SIZE_MM;
 
-    // Block off pallet positions
-    for (auto &p : pallet_poses)
-    {
-        int x = p[0] / 10;
-        int y = p[1] / 10;
-        int theta = p[2];
+    const double time_tolerance = 5.0;
 
-        // Block off 10mm radius around pallet
-        for (int i = -1; i <= 1; i++)
-        {
-            for (int j = -1; j <= 1; j++)
-            {
-                map_visual[x + i][y + j] = -1;
-            }
-        }
-    }
+    for (size_t i = 0; i < paths.size(); i++) {
+        for (size_t j = i + 1; j < paths.size(); j++) {
 
-    // Color robot paths
-    for (auto &robot_path : robot_paths)
-    {
-        for (int i = 0; i < robot_path.size(); i++)
-        {
-            std::vector<double> pose = robot_path[i];
-            int x = pose[0] / 10;
-            int y = pose[1] / 10;
-            int theta = pose[2];
+            for (const auto& point_a : paths[i]) {
+                for (const auto& point_b : paths[j]) {
 
-            map_visual[x][y] = i;
-        }
-    }
+                    if (point_a.size() < 5 || point_b.size() < 5) {
+                        continue;
+                    }
 
-    // Print map
-    for (int y = 0; y < map_visual[0].size(); y++)
-    {
-        for (int x = 0; x < map_visual.size(); x++)
-        {
-            if (map_visual[x][y] == -2)
-            {
-                std::cout << "\033[1;32m"
-                          << " O "
-                          << "\033[0m";
-            }
-            else if (map_visual[x][y] == -1)
-            {
-                std::cout << "\033[1;31m"
-                          << " + "
-                          << "\033[0m";
-            }
-            else
-            {
-                if (map_visual[x][y] < 10)
-                {
-                    std::cout << "\033[1;34m"
-                              << " " << map_visual[x][y] << " "
-                              << "\033[0m";
-                }
-                else
-                {
-                    std::cout << "\033[1;34m"
-                              << map_visual[x][y] << " "
-                              << "\033[0m";
-                }
-            }
-        }
-        std::cout << std::endl;
-    }
-}
+                    double time_a = point_a[3];
+                    double time_b = point_b[3];
 
-// Verify that the planned paths do not overlap at the same time step.
-bool verify_paths(std::vector<std::vector<std::vector<double>>> robot_paths)
-{
-    // Get the maximum path length
-    int max_path_length = 0;
-    for (auto &robot_path : robot_paths)
-    {
-        if (robot_path.size() > max_path_length)
-        {
-            max_path_length = robot_path.size();
-        }
-    }
+                    if (
+                        std::fabs(time_a - time_b) >
+                        time_tolerance
+                    ) {
+                        continue;
+                    }
 
-    // Check for collisions
-    for (int i = 0; i < max_path_length; i++)
-    {
-        std::vector<std::vector<double>> poses_at_time;
-        for (auto &robot_path : robot_paths)
-        {
-            if (i < robot_path.size())
-            {
-                poses_at_time.push_back(robot_path[i]);
-            }
-        }
+                    double dx = point_a[0] - point_b[0];
+                    double dy = point_a[1] - point_b[1];
 
-        for (int j = 0; j < poses_at_time.size(); j++)
-        {
-            for (int k = j + 1; k < poses_at_time.size(); k++)
-            {
-                if (poses_at_time[j][0] == poses_at_time[k][0] && poses_at_time[j][1] == poses_at_time[k][1])
-                {
-                    return false;
+                    double distance = std::sqrt(
+                        dx * dx + dy * dy
+                    );
+
+                    if (distance < minimum_distance) {
+                        std::cerr
+                            << "WARNING: Possible collision between robot "
+                            << i << " and robot " << j
+                            << std::endl;
+
+                        return false;
+                    }
                 }
             }
         }
@@ -171,123 +155,302 @@ bool verify_paths(std::vector<std::vector<std::vector<double>>> robot_paths)
     return true;
 }
 
-void run_planner_test()
-{
-    // Generate a 500mm x 500mm map with pallets at (100, 100, 0)
-    std::vector<std::vector<double>> pallet_poses = {{100, 100, 0}, {200, 200, 0}};
-    std::vector<std::vector<int>> map = generate_map(500, 500, pallet_poses);
 
-    // Create a planner with 1 robot
-    Planner *planner = new Planner(2);
+// --------------------------------------------------
+// Print planned paths
+// --------------------------------------------------
+void print_paths(
+    const std::vector<std::vector<std::vector<double>>>& paths
+) {
+    for (size_t i = 0; i < paths.size(); i++) {
 
-    // Set the map
-    planner->set_map(map);
+        std::cout << "\nRobot " << i << " path:\n";
 
-    // Set the robot poses
-    std::vector<std::vector<double>> robot_poses = {{50, 50, 0}, {50, 150, 0}};
-    planner->set_robot_poses(robot_poses);
+        for (const auto& point : paths[i]) {
 
-    // Set the goal poses at (400, 400, 0)
-    std::vector<std::vector<double>> goal_poses = {{400, 400, 0}, {200, 400, 0}};
+            if (point.size() < 5) {
+                continue;
+            }
 
-    // Create the pallet and goal poses vector
-    std::vector<std::vector<double>> pallet_and_goal_poses;
-    for (int i = 0; i < pallet_poses.size(); i++)
-    {
-        pallet_and_goal_poses.push_back({pallet_poses[i][0], pallet_poses[i][1], pallet_poses[i][2], goal_poses[i][0], goal_poses[i][1], goal_poses[i][2]});
+            std::cout
+                << "x: " << point[0]
+                << " mm, y: " << point[1]
+                << " mm, theta: " << point[2]
+                << " rad, time: " << point[3]
+                << ", tag: " << point[4]
+                << std::endl;
+        }
     }
-
-    // Set the pallet and goal poses
-    planner->set_pallet_and_goal_poses(pallet_and_goal_poses);
-
-    // Time the planning in milliseconds
-    auto start = std::chrono::high_resolution_clock::now();
-    // Plan
-    planner->plan();
-    auto stop = std::chrono::high_resolution_clock::now();
-    auto duration = std::chrono::duration_cast<std::chrono::milliseconds>(stop - start);
-    std::cout << "Planning took " << duration.count() << " milliseconds" << std::endl;
-
-    // Get the planned paths
-    std::vector<std::vector<std::vector<double>>> paths = planner->get_paths();
-
-    // Verify that the paths do not overlap
-    bool valid_paths = verify_paths(paths);
-    if (valid_paths)
-    {
-        std::cout << "Valid paths!" << std::endl;
-    }
-    else
-    {
-        std::cout << "Invalid paths!" << std::endl;
-    }
-
-    // Visualize the planned paths
-    visualize_paths(map, paths, pallet_poses);
 }
 
-Planner *planner;
 
-void Planner_Init(int num_robots)
-{
-    planner = new Planner(num_robots);
+// --------------------------------------------------
+// Test planner with 3 robots
+// --------------------------------------------------
+int run_planner_test() {
+
+    std::cout << "\nRunning planner test...\n";
+
+    try {
+
+        double map_length = 1840;
+        double map_width = 1500;
+
+        std::vector<std::vector<double>> robot_poses = {
+            {100, 100, 0},
+            {100, 500, 0},
+            {100, 900, 0}
+        };
+
+        std::vector<std::vector<double>> goal_poses = {
+            {1500, 100, 0},
+            {1500, 500, 0},
+            {1500, 900, 0}
+        };
+
+        Planner test_planner(3);
+
+        auto map = generate_map(
+            map_length,
+            map_width
+        );
+
+        test_planner.set_map(map);
+        test_planner.set_robot_poses(robot_poses);
+        test_planner.set_goal_poses(goal_poses);
+
+        int result = test_planner.plan();
+
+        if (result != 0) {
+            std::cerr << "Planner test failed.\n";
+            return -1;
+        }
+
+        auto paths = test_planner.get_paths();
+
+        print_paths(paths);
+
+        if (!verify_paths(paths)) {
+            std::cerr
+                << "Warning: possible robot path collision detected."
+                << std::endl;
+        }
+
+        std::cout << "\nPlanner test completed.\n";
+
+        return 0;
+    }
+    catch (const std::exception& e) {
+
+        std::cerr
+            << "Planner test error: "
+            << e.what()
+            << std::endl;
+
+        return -1;
+    }
 }
 
-/**
- * @brief Generates robot paths given a map and a set of pallet and goal poses.
- *
- * @param map_size A vector containing the map size in the format [x, y] (mm).
- * @param robot_poses Poses of the robots in the format [x, y, theta] (mm, mm, radians).
- * @param pallet_poses Poses of the pallets in the format [x, y, theta] (mm, mm, radians).
- * @param goal_poses Poses of the goals in the format [x, y, theta] (mm, mm, radians).
- * @return std::vector<std::vector<std::vector<double>>>
- */
-std::vector<std::vector<std::vector<double>>> Planner_GeneratePaths(std::vector<int> map_size, std::vector<std::vector<double>> robot_poses, std::vector<std::vector<double>> pallet_poses, std::vector<std::vector<double>> goal_poses)
-{
 
-    // Generate a 500mm x 500mm map with pallets at (100, 100, 0)
-    std::vector<std::vector<int>> map = generate_map(map_size[0], map_size[1], pallet_poses);
+// --------------------------------------------------
+// Initialize planner
+//
+// Example:
+// Planner_Init(1)  -> one robot
+// Planner_Init(3)  -> three robots
+// --------------------------------------------------
+void Planner_Init(int num_robots) {
 
-    // Set the map
-    planner->set_map(map);
-
-    // Print robot poses
-    std::cout << "Robot poses from Planner_GeneratePaths: " << std::endl;
-    for (auto &robot_pose : robot_poses)
-    {
-        std::cout << robot_pose[0] << ", " << robot_pose[1] << ", " << robot_pose[2] << std::endl;
+    if (num_robots <= 0) {
+        throw std::invalid_argument(
+            "Number of robots must be greater than zero"
+        );
     }
 
-    // Set the robot poses
-    planner->set_robot_poses(robot_poses);
+    planner.reset();
 
-    // Create the pallet and goal poses vector
-    std::vector<std::vector<double>> pallet_and_goal_poses;
-    for (int i = 0; i < pallet_poses.size(); i++)
-    {
-        pallet_and_goal_poses.push_back({pallet_poses[i][0], pallet_poses[i][1], pallet_poses[i][2], goal_poses[i][0], goal_poses[i][1], goal_poses[i][2]});
-    }
+    planner = std::make_unique<Planner>(num_robots);
 
-    // Set the pallet and goal poses
-    planner->set_pallet_and_goal_poses(pallet_and_goal_poses);
+    planner_robot_count = num_robots;
 
-    // Plan
-    planner->plan();
-
-    // Get the planned paths
-    std::vector<std::vector<std::vector<double>>> paths = planner->get_paths();
-
-    return paths;
+    std::cout
+        << "Planner initialized for "
+        << num_robots
+        << " robot(s)."
+        << std::endl;
 }
 
-// Pybind for hello world function
-PYBIND11_MODULE(planner, m)
-{
-    m.doc() = "pybind11 example plugin"; // optional module docstring
 
-    m.def("run_planner_test", &run_planner_test, "A function which prints runs the planner world");
+// --------------------------------------------------
+// Generate paths
+//
+// Inputs:
+// map_size   = [map_length_mm, map_width_mm]
+//
+// robot_poses = [
+//     [robot1_x, robot1_y, robot1_theta],
+//     [robot2_x, robot2_y, robot2_theta]
+// ]
+//
+// goal_poses = [
+//     [goal1_x, goal1_y, goal1_theta],
+//     [goal2_x, goal2_y, goal2_theta]
+// ]
+//
+// All positions are in mm.
+// All angles are in radians.
+// --------------------------------------------------
+int Planner_GeneratePaths(
+    std::vector<double> map_size,
+    std::vector<std::vector<double>> robot_poses,
+    std::vector<std::vector<double>> goal_poses
+) {
 
-    m.def("Planner_Init", &Planner_Init, "A function which initializes the planner");
+    if (!planner) {
+        throw std::runtime_error(
+            "Planner is not initialized. Call Planner_Init() first."
+        );
+    }
 
-    m.def("Planner_GeneratePaths", &Planner_GeneratePaths, "A function which takes in map size, robot poses, pallet poses, and goal poses. Returns a vector of paths for each robot.");
+    try {
+
+        // Validate map dimensions
+        if (map_size.size() != 2) {
+            throw std::invalid_argument(
+                "map_size must contain [length, width]"
+            );
+        }
+
+        double map_length_mm = map_size[0];
+        double map_width_mm = map_size[1];
+
+        // Validate number of robot poses
+        if (
+            static_cast<int>(robot_poses.size()) !=
+            planner_robot_count
+        ) {
+            throw std::invalid_argument(
+                "Number of robot poses must match Planner_Init()"
+            );
+        }
+
+        // Every robot must have one goal.
+        if (goal_poses.size() != robot_poses.size()) {
+            throw std::invalid_argument(
+                "Each robot must have exactly one goal pose"
+            );
+        }
+
+        if (goal_poses.empty()) {
+            throw std::invalid_argument(
+                "At least one goal pose is required"
+            );
+        }
+
+        // Validate individual poses
+        for (size_t i = 0; i < robot_poses.size(); i++) {
+
+            validate_pose(
+                robot_poses[i],
+                "Robot pose " + std::to_string(i)
+            );
+
+            validate_pose(
+                goal_poses[i],
+                "Goal pose " + std::to_string(i)
+            );
+        }
+
+        // Create empty map
+        auto map = generate_map(
+            map_length_mm,
+            map_width_mm
+        );
+
+        // Set planner inputs
+        planner->set_map(map);
+
+        planner->set_robot_poses(
+            robot_poses
+        );
+
+        planner->set_goal_poses(
+            goal_poses
+        );
+
+        std::cout << "\nGenerating robot paths...\n";
+
+        // Run path planning
+        int result = planner->plan();
+
+        if (result != 0) {
+            std::cerr
+                << "Path planning failed."
+                << std::endl;
+
+            return -1;
+        }
+
+        // Retrieve paths
+        auto paths = planner->get_paths();
+
+        // Display paths
+        print_paths(paths);
+
+        // Check possible collisions
+        if (!verify_paths(paths)) {
+            std::cerr
+                << "Warning: possible collision detected between robots."
+                << std::endl;
+
+            return -1;
+        }
+
+        std::cout
+            << "\nPath generation successful."
+            << std::endl;
+
+        return 0;
+    }
+    catch (const std::exception& e) {
+
+        std::cerr
+            << "Planner error: "
+            << e.what()
+            << std::endl;
+
+        return -1;
+    }
+}
+
+
+// --------------------------------------------------
+// Python bindings
+// --------------------------------------------------
+PYBIND11_MODULE(planner, m) {
+
+    m.doc() =
+        "Multi-robot warehouse motion planning module";
+
+    m.def(
+        "Planner_Init",
+        &Planner_Init,
+        py::arg("num_robots"),
+        "Initialize the planner with the number of robots"
+    );
+
+    m.def(
+        "Planner_GeneratePaths",
+        &Planner_GeneratePaths,
+        py::arg("map_size"),
+        py::arg("robot_poses"),
+        py::arg("goal_poses"),
+        "Generate paths from robot poses to goal poses"
+    );
+
+    m.def(
+        "run_planner_test",
+        &run_planner_test,
+        "Run a three-robot planner test"
+    );
 }

@@ -1,212 +1,143 @@
-/**
- * @file planner.cc
- * @author Prithu Pareek (ppareek@andrew.cmu.edu)
- * @brief
- * @version 0.1
- * @date 2022-10-07
- *
- * @copyright Copyright (c) 2022
- *
- */
-
 #include "planner.hh"
+
+#include <iostream>
+#include <stdexcept>
 #include <cmath>
-#include <math.h>
 
 Planner::Planner(int num_robots)
+    : num_robots(num_robots)
 {
-    this->num_robots = num_robots;
+    if (num_robots <= 0)
+        throw std::invalid_argument("Number of robots must be positive.");
 
-    // Create planners for each robot
-    for (int i = 0; i < num_robots; i++)
-    {
-        MotionPlanner *p = new MotionPlanner(i);
-        this->motion_planners.push_back(p);
-    }
+    motion_planners.reserve(num_robots);
 
-    // Create a task planner
-    this->task_planner = new TaskPlanner(num_robots);
+    for (int i = 0; i < num_robots; ++i)
+        motion_planners.emplace_back(i);
+
+    paths.resize(num_robots);
 }
 
-Planner::~Planner()
+void Planner::set_map(const std::vector<std::vector<int>>& map)
 {
-}
+    if (map.empty() || map[0].empty())
+        throw std::invalid_argument("Map cannot be empty.");
 
-void Planner::set_map(std::vector<std::vector<int>> map)
-{
     this->map = map;
 
-    // Set the map for each robot
-    for (int i = 0; i < this->num_robots; i++)
-    {
-        this->motion_planners[i]->set_map(map);
-    }
+    for (auto& motion_planner : motion_planners)
+        motion_planner.set_map(map);
 }
 
-void Planner::set_robot_poses(std::vector<std::vector<double>> robot_poses)
+void Planner::set_robot_poses(
+    const std::vector<std::vector<double>>& robot_poses)
 {
-    // clear the previous robot poses
+    if (robot_poses.size() != static_cast<size_t>(num_robots))
+        throw std::invalid_argument("Robot pose count does not match.");
+
     this->robot_poses.clear();
 
-    // set this->robot_poses to robot_poses divided by 10 to convert from mm to cm (round to nearest int), skip the last element
-    for (int i = 0; i < robot_poses.size(); i++)
+    for (const auto& pose : robot_poses)
     {
-        std::vector<double> robot_pose;
-        for (int j = 0; j < robot_poses[i].size() - 1; j++)
+        if (pose.size() != 3)
+            throw std::invalid_argument("Each robot pose must be [x,y,theta].");
+
+        // Input is millimetres; internal planner coordinates are centimetres.
+        this->robot_poses.push_back(
         {
-            robot_pose.push_back(round(robot_poses[i][j] / 10));
-        }
-        // push the last element of robot_poses[i] to robot_pose (theta)
-        robot_pose.push_back(robot_poses[i][robot_poses[i].size() - 1]);
-        this->robot_poses.push_back(robot_pose);
+            pose[0] / 10.0,
+            pose[1] / 10.0,
+            pose[2]
+        });
     }
 }
 
-void Planner::set_pallet_and_goal_poses(std::vector<std::vector<double>> pallet_and_goal_poses)
+void Planner::set_goal_poses(
+    const std::vector<std::vector<double>>& goal_poses)
 {
-    // clear the previous pallet and goal poses
-    this->pallet_and_goal_poses.clear();
+    if (goal_poses.size() != static_cast<size_t>(num_robots))
+        throw std::invalid_argument("Goal pose count does not match.");
 
-    // Set this->pallet_and_goal_poses to pallet_and_goal_poses divided by 10 to convert from mm to cm (round to nearest int), don't convert the thetas
-    for (int i = 0; i < pallet_and_goal_poses.size(); i++)
-    {
-        std::vector<double> pallet_and_goal_pose;
-        for (int j = 0; j < pallet_and_goal_poses[i].size(); j++)
-        {
-            if (j == 2 || j == 5)
-            {
-                pallet_and_goal_pose.push_back(pallet_and_goal_poses[i][j]);
-            }
-            else
-            {
-                pallet_and_goal_pose.push_back(round(pallet_and_goal_poses[i][j] / 10));
-            }
-        }
-        this->pallet_and_goal_poses.push_back(pallet_and_goal_pose);
-    }
+    this->goal_poses.clear();
 
-    // print pallet_and_goal_poses
-    std::cout << "pallet_and_goal_poses: " << std::endl;
-    for (int i = 0; i < this->pallet_and_goal_poses.size(); i++)
+    for (const auto& pose : goal_poses)
     {
-        for (int j = 0; j < this->pallet_and_goal_poses[i].size(); j++)
+        if (pose.size() != 3)
+            throw std::invalid_argument("Each goal pose must be [x,y,theta].");
+
+        // Input is millimetres; internal planner coordinates are centimetres.
+        this->goal_poses.push_back(
         {
-            std::cout << this->pallet_and_goal_poses[i][j] << " ";
-        }
-        std::cout << std::endl;
+            pose[0] / 10.0,
+            pose[1] / 10.0,
+            pose[2]
+        });
     }
 }
 
 int Planner::plan()
 {
-    // Assign tasks to robots
-    this->task_planner->assign_pallets_to_robots(this->robot_poses, this->pallet_and_goal_poses);
-    std::vector<int> task_assignments = this->task_planner->get_task_assignments();
-
-    // init the paths vector
-    this->paths = std::vector<std::vector<std::vector<double>>>(this->num_robots);
-
-    // create default paths for all robots to avoid static collisions
-    for (int i = 0; i < this->num_robots; i++)
+    if (map.empty() || robot_poses.size() != static_cast<size_t>(num_robots) ||
+        goal_poses.size() != static_cast<size_t>(num_robots))
     {
-        // create a path with only the current robot pose
-        this->paths[i] = {{this->robot_poses[i][0], this->robot_poses[i][1], this->robot_poses[i][2], 0, 2}};
+        std::cerr << "Planner inputs are incomplete.\n";
+        return -1;
     }
 
-    // Plan paths for each robot
-    for (int i = 0; i < this->num_robots; i++)
+    paths.assign(num_robots, {});
+
+    // Plan robots one by one. Each later robot checks the paths
+    // already generated for the earlier robots.
+    for (int i = 0; i < num_robots; ++i)
     {
-        std::cout << "Planning for robot " << i << std::endl;
+        motion_planners[i].set_map(map);
+        motion_planners[i].set_start(robot_poses[i]);
+        motion_planners[i].set_goal(goal_poses[i]);
+        motion_planners[i].set_robot_paths(paths);
 
-        // print the current robot pose
-        std::cout << "Current robot pose: " << std::endl;
-        for (int j = 0; j < this->robot_poses[i].size(); j++)
+        if (motion_planners[i].plan() != 0)
         {
-            std::cout << this->robot_poses[i][j] << " ";
+            std::cerr << "Planning failed for robot " << i << ".\n";
+            return -1;
         }
 
-        if (task_assignments[i] == -1)
-        {
-            // No task assigned to this robot
-            std::cout << "No task assigned to this robot" << std::endl;
-            continue;
-        }
-
-        // print the current pallet and goal pose
-        std::cout << "Current pallet and goal pose: " << std::endl;
-        for (int j = 0; j < this->pallet_and_goal_poses[task_assignments[i]].size(); j++)
-        {
-            std::cout << this->pallet_and_goal_poses[task_assignments[i]][j] << " ";
-        }
-
-        this->motion_planners[i]->set_start(this->robot_poses[i]);
-        this->motion_planners[i]->set_goals(this->pallet_and_goal_poses[task_assignments[i]]);
-        this->motion_planners[i]->set_robot_paths(this->paths);
-
-        if (this->motion_planners[i]->plan() == -1)
-        {
-            std::cout << "Planning failed for robot " << i << std::endl;
-            // unassign the task from this robot
-            this->task_planner->unassign_pallet_from_robot(i);
-            // update the task assignments
-            task_assignments = this->task_planner->get_task_assignments();
-
-        } else {
-            std::cout << "Planning successful for robot " << i << std::endl;
-            this->paths[i] = this->motion_planners[i]->get_path();
-        }
-    }
-
-    // set all paths with no tasks assigned to empty
-    for (int i = 0; i < this->num_robots; i++)
-    {
-        if (task_assignments[i] == -1)
-        {
-            this->paths[i].clear();
-        }
+        paths[i] = motion_planners[i].get_path();
     }
 
     return 0;
 }
 
-std::vector<std::vector<std::vector<double>>> Planner::get_paths()
+std::vector<std::vector<std::vector<double>>> Planner::get_paths() const
 {
-    // return the paths for all the robots, convert back to cm from mm
-    std::vector<std::vector<std::vector<double>>> paths;
-    for (int i = 0; i < this->paths.size(); i++)
+    // Convert centimetres back to millimetres for Python.
+    auto output = paths;
+
+    for (auto& robot_path : output)
     {
-        std::vector<std::vector<double>> path;
-        for (int j = 0; j < this->paths[i].size(); j++)
+        for (auto& point : robot_path)
         {
-            std::vector<double> pose;
-            for (int k = 0; k < this->paths[i][j].size(); k++)
-            {
-                if (k == 0 || k == 1)
-                {
-                    pose.push_back(this->paths[i][j][k] * 10);
-                }
-                else if (k == 2)
-                {
-                    // convert theta from 0 to 2pi to -pi to pi using atan2
-                    pose.push_back(atan2(sin(this->paths[i][j][k]), cos(this->paths[i][j][k])));
-                }
-                else
-                {
-                    pose.push_back(this->paths[i][j][k]);
-                }
-            }
-            path.push_back(pose);
+            point[0] *= 10.0;
+            point[1] *= 10.0;
         }
-        paths.push_back(path);
     }
-    return paths;
+
+    return output;
 }
 
-void Planner::print_paths()
+void Planner::print_paths() const
 {
-    for (int i = 0; i < this->num_robots; i++)
+    for (size_t robot = 0; robot < paths.size(); ++robot)
     {
-        std::cout << "Printing path for robot " << i << std::endl;
-        this->motion_planners[i]->print_path();
+        std::cout << "\nRobot " << robot + 1 << ":\n";
+
+        for (const auto& point : paths[robot])
+        {
+            std::cout
+                << "X: " << point[0] * 10.0 << " mm, "
+                << "Y: " << point[1] * 10.0 << " mm, "
+                << "Theta: " << point[2] << ", "
+                << "Time: " << point[3] << ", "
+                << "Tag: " << point[4] << '\n';
+        }
     }
 }
