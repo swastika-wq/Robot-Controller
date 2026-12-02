@@ -104,47 +104,33 @@ std::vector<std::vector<int>> generate_map(
 // 0 = normal movement
 // 2 = destination
 // --------------------------------------------------
+
 bool verify_paths(
     const std::vector<std::vector<std::vector<double>>>& paths
 ) {
-    const double minimum_distance =
-        2.0 * ROBOT_FOOTPRINT_RADIUS * CELL_SIZE_MM;
-
+    // Paths are in centimetres internally.
+    const double minimum_distance = ROBOT_WIDTH;
     const double time_tolerance = 5.0;
 
-    for (size_t i = 0; i < paths.size(); i++) {
-        for (size_t j = i + 1; j < paths.size(); j++) {
-
-            for (const auto& point_a : paths[i]) {
-                for (const auto& point_b : paths[j]) {
-
-                    if (point_a.size() < 5 || point_b.size() < 5) {
+    for (size_t i = 0; i < paths.size(); ++i) {
+        for (size_t j = i + 1; j < paths.size(); ++j) {
+            for (const auto& a : paths[i]) {
+                for (const auto& b : paths[j]) {
+                    if (a.size() < 5 || b.size() < 5) {
                         continue;
                     }
 
-                    double time_a = point_a[3];
-                    double time_b = point_b[3];
-
-                    if (
-                        std::fabs(time_a - time_b) >
-                        time_tolerance
-                    ) {
+                    if (std::fabs(a[3] - b[3]) > time_tolerance) {
                         continue;
                     }
 
-                    double dx = point_a[0] - point_b[0];
-                    double dy = point_a[1] - point_b[1];
+                    const double dx = a[0] - b[0];
+                    const double dy = a[1] - b[1];
 
-                    double distance = std::sqrt(
-                        dx * dx + dy * dy
-                    );
-
-                    if (distance < minimum_distance) {
+                    if (std::hypot(dx, dy) < minimum_distance) {
                         std::cerr
                             << "WARNING: Possible collision between robot "
-                            << i << " and robot " << j
-                            << std::endl;
-
+                            << i << " and robot " << j << std::endl;
                         return false;
                     }
                 }
@@ -154,6 +140,7 @@ bool verify_paths(
 
     return true;
 }
+
 
 
 // --------------------------------------------------
@@ -189,23 +176,23 @@ void print_paths(
 // --------------------------------------------------
 int run_planner_test() {
 
-    std::cout << "\nRunning planner test...\n";
+     std::cout << "\nRunning planner test...\n";
 
     try {
 
-        double map_length = 1840;
-        double map_width = 1500;
+        double map_length = 840;  // 84 cm
+        double map_width = 600;   // 60 cm
 
         std::vector<std::vector<double>> robot_poses = {
             {100, 100, 0},
-            {100, 500, 0},
-            {100, 900, 0}
+            {100, 300, 0},
+            {100, 500, 0}
         };
 
         std::vector<std::vector<double>> goal_poses = {
-            {1500, 100, 0},
-            {1500, 500, 0},
-            {1500, 900, 0}
+            {740, 100, 0},
+            {740, 300, 0},
+            {740, 500, 0}
         };
 
         Planner test_planner(3);
@@ -300,12 +287,12 @@ void Planner_Init(int num_robots) {
 // All positions are in mm.
 // All angles are in radians.
 // --------------------------------------------------
+
 int Planner_GeneratePaths(
     std::vector<double> map_size,
     std::vector<std::vector<double>> robot_poses,
     std::vector<std::vector<double>> goal_poses
 ) {
-
     if (!planner) {
         throw std::runtime_error(
             "Planner is not initialized. Call Planner_Init() first."
@@ -313,42 +300,58 @@ int Planner_GeneratePaths(
     }
 
     try {
-
-        // Validate map dimensions
+        // 1. Validate map dimensions
         if (map_size.size() != 2) {
             throw std::invalid_argument(
-                "map_size must contain [length, width]"
+                "map_size must contain [length_mm, width_mm]"
             );
         }
 
-        double map_length_mm = map_size[0];
-        double map_width_mm = map_size[1];
+        const double length_mm = map_size[0];
+        const double width_mm = map_size[1];
 
-        // Validate number of robot poses
-        if (
-            static_cast<int>(robot_poses.size()) !=
-            planner_robot_count
-        ) {
+        if (!std::isfinite(length_mm) ||
+            !std::isfinite(width_mm) ||
+            length_mm <= 0 ||
+            width_mm <= 0) {
             throw std::invalid_argument(
-                "Number of robot poses must match Planner_Init()"
+                "Map dimensions must be positive and finite."
             );
         }
 
-        // Every robot must have one goal.
+        if (std::fmod(length_mm, CELL_SIZE_MM) != 0 ||
+            std::fmod(width_mm, CELL_SIZE_MM) != 0) {
+            throw std::invalid_argument(
+                "Map dimensions must be multiples of 10 mm."
+            );
+        }
+
+        // 2. Validate number of robots and goals
+        if (robot_poses.size() !=
+            static_cast<size_t>(planner_robot_count)) {
+            throw std::invalid_argument(
+                "Robot pose count does not match Planner_Init()."
+            );
+        }
+
         if (goal_poses.size() != robot_poses.size()) {
             throw std::invalid_argument(
-                "Each robot must have exactly one goal pose"
+                "Each robot must have exactly one goal pose."
             );
         }
 
-        if (goal_poses.empty()) {
+        if (robot_poses.empty()) {
             throw std::invalid_argument(
-                "At least one goal pose is required"
+                "At least one robot is required."
             );
         }
 
-        // Validate individual poses
-        for (size_t i = 0; i < robot_poses.size(); i++) {
+        // 3. Convert millimetres to centimetres.
+        // The MotionPlanner uses 1 cm grid cells.
+        std::vector<std::vector<double>> robots_cm;
+        std::vector<std::vector<double>> goals_cm;
+
+        for (size_t i = 0; i < robot_poses.size(); ++i) {
 
             validate_pose(
                 robot_poses[i],
@@ -359,48 +362,103 @@ int Planner_GeneratePaths(
                 goal_poses[i],
                 "Goal pose " + std::to_string(i)
             );
+
+            // Check whether positions are inside the map.
+            if (robot_poses[i][0] < 0 ||
+                robot_poses[i][0] > length_mm ||
+                robot_poses[i][1] < 0 ||
+                robot_poses[i][1] > width_mm) {
+                throw std::invalid_argument(
+                    "Robot " + std::to_string(i) +
+                    " is outside the warehouse map."
+                );
+            }
+
+            if (goal_poses[i][0] < 0 ||
+                goal_poses[i][0] > length_mm ||
+                goal_poses[i][1] < 0 ||
+                goal_poses[i][1] > width_mm) {
+                throw std::invalid_argument(
+                    "Goal " + std::to_string(i) +
+                    " is outside the warehouse map."
+                );
+            }
+
+            robots_cm.push_back({
+                robot_poses[i][0] / 10.0,
+                robot_poses[i][1] / 10.0,
+                robot_poses[i][2]
+            });
+
+            goals_cm.push_back({
+                goal_poses[i][0] / 10.0,
+                goal_poses[i][1] / 10.0,
+                goal_poses[i][2]
+            });
         }
 
-        // Create empty map
+        // 4. Generate empty warehouse map.
+        // Map dimensions are converted to centimetre cells.
         auto map = generate_map(
-            map_length_mm,
-            map_width_mm
+            length_mm,
+            width_mm
         );
 
-        // Set planner inputs
+        // 5. Set planner inputs.
         planner->set_map(map);
 
         planner->set_robot_poses(
-            robot_poses
+            robots_cm
         );
 
         planner->set_goal_poses(
-            goal_poses
+            goals_cm
         );
 
-        std::cout << "\nGenerating robot paths...\n";
+        std::cout << "\n========== PATH PLANNING ==========\n";
+        std::cout << "Robots: " << robot_poses.size() << "\n";
+        std::cout << "Map: " << length_mm
+                  << " x " << width_mm << " mm\n";
 
-        // Run path planning
-        int result = planner->plan();
+        // 6. Execute A* path planning.
+        const int result = planner->plan();
 
         if (result != 0) {
             std::cerr
-                << "Path planning failed."
+                << "Path planning failed. Status: "
+                << result << std::endl;
+
+            return -1;
+        }
+
+        // 7. Retrieve generated paths.
+        const auto paths = planner->get_paths();
+
+        if (paths.size() != robot_poses.size()) {
+            std::cerr
+                << "Unexpected number of generated paths."
                 << std::endl;
 
             return -1;
         }
 
-        // Retrieve paths
-        auto paths = planner->get_paths();
+        for (size_t i = 0; i < paths.size(); ++i) {
+            if (paths[i].empty()) {
+                std::cerr
+                    << "Empty path for robot "
+                    << i << std::endl;
 
-        // Display paths
+                return -1;
+            }
+        }
+
+        // 8. Display paths.
         print_paths(paths);
 
-        // Check possible collisions
+        // 9. Verify possible collisions.
         if (!verify_paths(paths)) {
             std::cerr
-                << "Warning: possible collision detected between robots."
+                << "Warning: Possible collision detected."
                 << std::endl;
 
             return -1;
@@ -413,7 +471,6 @@ int Planner_GeneratePaths(
         return 0;
     }
     catch (const std::exception& e) {
-
         std::cerr
             << "Planner error: "
             << e.what()
@@ -424,8 +481,25 @@ int Planner_GeneratePaths(
 }
 
 
-// --------------------------------------------------
-// Python bindings
+// ==================================================
+// RETRIEVE GENERATED PATHS FOR PYTHON
+// Internal path coordinates: centimetres
+// Returned path coordinates: millimetres
+// ==================================================
+
+std::vector<std::vector<std::vector<double>>> Planner_GetPaths()
+{
+    if (!planner) {
+        throw std::runtime_error(
+            "Planner is not initialized. Call Planner_Init() first."
+        );
+    }
+
+    return planner->get_paths();
+}
+
+
+
 // --------------------------------------------------
 PYBIND11_MODULE(planner, m) {
 
@@ -439,18 +513,29 @@ PYBIND11_MODULE(planner, m) {
         "Initialize the planner with the number of robots"
     );
 
+// Three-argument version: no pallet poses supplied
+    // ============================================================
+// PYTHON BINDINGS: SUPPORT 3 OR 4 ARGUMENTS
+// ============================================================
+
     m.def(
         "Planner_GeneratePaths",
         &Planner_GeneratePaths,
         py::arg("map_size"),
         py::arg("robot_poses"),
         py::arg("goal_poses"),
-        "Generate paths from robot poses to goal poses"
+        "Generate paths from robot poses to assigned goal poses"
     );
-
     m.def(
         "run_planner_test",
         &run_planner_test,
         "Run a three-robot planner test"
     );
+
+    m.def(
+        "Planner_GetPaths",
+        &Planner_GetPaths,
+        "Retrieve generated robot paths in millimetres"
+    );
 }
+

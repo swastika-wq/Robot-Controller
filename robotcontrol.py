@@ -26,16 +26,16 @@ except ImportError as exc:
 
 ESP32_URL = os.environ.get(
     "ROBOT_3_URL",
-    "http://192.168.137.251"
+    "http://192.168.137.100"
 ).rstrip("/")
 
 DEFAULT_ROBOT_ID = 10
 
 # Warehouse dimensions in millimetres
-MAP_SIZE_MM = [1840, 1500]
+MAP_SIZE_MM = [840, 900]
 
 # Physical ArUco marker size
-MARKER_SIZE_CM = 4.0
+MARKER_SIZE_CM = 6.0
 
 # Camera
 CAMERA_INDEX = 0
@@ -87,7 +87,8 @@ frame_lock = threading.Lock()
 pose_lock = threading.Lock()
 request_lock = threading.Lock()
 sequence_lock = threading.Lock()
-
+world_homography = None
+homography_lock = threading.Lock()
 latest_frame = None
 detected_markers = {}
 latest_robot_poses = {}
@@ -273,75 +274,59 @@ def camera_to_world(x_cm, y_cm, theta_deg):
     return world_x, world_y, world_theta
 
 
+
 def pose_for_planner(pose):
     """
-    Convert camera pose into the C++ planner format:
-
-        [x_mm, y_mm, theta_rad]
+    Convert warehouse pose from cm/degrees to planner mm/radians.
     """
 
-    x_cm, y_cm, theta_deg = (
-        pose["x"],
-        pose["y"],
-        pose["theta"]
-    )
-
-    x_world, y_world, theta_rad = camera_to_world(
-        x_cm,
-        y_cm,
-        theta_deg
-    )
-
     return [
-        x_world * 10.0,
-        y_world * 10.0,
-        theta_rad
+        float(pose["x"]) * 10.0,
+        float(pose["y"]) * 10.0,
+        math.radians(float(pose["theta"]))
     ]
+
 
 
 # ============================================================
 # ARUCO DETECTION
 # ============================================================
 
+
 def detect_markers(frame, camera_matrix=None, distortion=None):
     """
-    Detect ArUco markers and estimate their poses.
+    Detect ArUco markers and transform their image positions
+    into warehouse coordinates using the four corner markers.
 
-    Returns:
-        markers:
-            marker ID -> image position and pose
+    Warehouse coordinates:
+        Top-left     = (0, 0)
+        Bottom-left  = (0, map width)
+        Bottom-right = (map length, map width)
+        Top-right    = (map length, 0)
 
-        poses:
-            marker ID -> world pose in cm and degrees
+    Returned pose:
+        x, y in cm
+        theta in degrees
     """
+
+    global world_homography
 
     markers = {}
     poses = {}
 
     aruco = cv.aruco
-
     dictionary = aruco.getPredefinedDictionary(
         aruco.DICT_4X4_50
     )
 
-    gray = cv.cvtColor(
-        frame,
-        cv.COLOR_BGR2GRAY
-    )
+    gray = cv.cvtColor(frame, cv.COLOR_BGR2GRAY)
 
     if hasattr(aruco, "ArucoDetector"):
         parameters = aruco.DetectorParameters()
-
-        detector = aruco.ArucoDetector(
-            dictionary,
-            parameters
-        )
-
+        detector = aruco.ArucoDetector(dictionary, parameters)
         corners, ids, _ = detector.detectMarkers(gray)
-
     else:
         parameters = aruco.DetectorParameters_create()
-
         corners, ids, _ = aruco.detectMarkers(
             gray,
             dictionary,
@@ -351,90 +336,127 @@ def detect_markers(frame, camera_matrix=None, distortion=None):
     if ids is None:
         return markers, poses
 
-    half = MARKER_SIZE_CM / 2.0
+    image_centres = {}
 
-    object_points = np.array(
-        [
-            [-half, half, 0],
-            [half, half, 0],
-            [half, -half, 0],
-            [-half, -half, 0]
-        ],
-        dtype=np.float32
-    )
+    for index, marker_id in enumerate(ids.flatten()):
+        marker_id = int(marker_id)
+        image_points = corners[index].reshape(4, 2).astype(np.float32)
 
+        center = image_points.mean(axis=0)
+
+        image_centres[marker_id] = center
+
+        markers[marker_id] = {
+            "cx": float(center[0]),
+            "cy": float(center[1]),
+            "yaw_rad": math.atan2(
+                image_points[1][1] - image_points[0][1],
+                image_points[1][0] - image_points[0][0]
+            ),
+            "pose": None
+        }
+
+    # Calculate a new homography when all four corner markers are visible.
+    required_corners = [0, 1, 2, 3]
+
+    if all(marker_id in image_centres for marker_id in required_corners):
+
+        src = np.array(
+            [
+                image_centres[0],  # Top-left
+                image_centres[1],  # Bottom-left
+                image_centres[2],  # Bottom-right
+                image_centres[3]   # Top-right
+            ],
+            dtype=np.float32
+        )
+
+        map_length_cm = MAP_SIZE_MM[0] / 10.0
+        map_width_cm = MAP_SIZE_MM[1] / 10.0
+
+        dst = np.array(
+            [
+                [0.0, 0.0],
+                [0.0, map_width_cm],
+                [map_length_cm, map_width_cm],
+                [map_length_cm, 0.0]
+            ],
+            dtype=np.float32
+        )
+
+        new_homography = cv.getPerspectiveTransform(src, dst)
+
+        with homography_lock:
+            world_homography = new_homography
+
+    with homography_lock:
+        H = (
+            None if world_homography is None
+            else world_homography.copy()
+        )
+
+    if H is None:
+        print(
+            "[VISION] Waiting for all four corner markers "
+            "(IDs 0, 1, 2, 3) to establish the warehouse map."
+        )
+        return markers, poses
+
+    # Transform all detected marker positions into warehouse coordinates.
     for index, marker_id in enumerate(ids.flatten()):
 
         marker_id = int(marker_id)
 
-        image_points = corners[index].reshape(
-            4, 2
-        ).astype(np.float32)
+        image_points = corners[index].reshape(4, 2).astype(np.float32)
 
-        center_x = float(
-            image_points[:, 0].mean()
+        center = image_points.mean(axis=0)
+
+        # Transform marker centre.
+        center_input = np.array(
+            [[center]],
+            dtype=np.float32
         )
 
-        center_y = float(
-            image_points[:, 1].mean()
+        center_world = cv.perspectiveTransform(
+            center_input,
+            H
+        )[0][0]
+
+        world_x = float(center_world[0])
+        world_y = float(center_world[1])
+
+        # Transform a point along the marker's top edge to estimate heading.
+        direction_points = np.array(
+            [[
+                image_points[0],
+                image_points[1]
+            ]],
+            dtype=np.float32
         )
 
-        yaw_image = math.atan2(
-            image_points[1][1] - image_points[0][1],
-            image_points[1][0] - image_points[0][0]
-        )
+        direction_world = cv.perspectiveTransform(
+            direction_points,
+            H
+        )[0]
 
-        pose = None
+        dx = float(direction_world[1][0] - direction_world[0][0])
+        dy = float(direction_world[1][1] - direction_world[0][1])
 
-        if camera_matrix is not None and distortion is not None:
+        theta_deg = math.degrees(math.atan2(dy, dx))
 
-            success, rvec, tvec = cv.solvePnP(
-                object_points,
-                image_points,
-                camera_matrix,
-                distortion
-            )
-
-            if success:
-
-                rotation_matrix, _ = cv.Rodrigues(rvec)
-
-                theta_deg = math.degrees(
-                    math.atan2(
-                        rotation_matrix[1, 0],
-                        rotation_matrix[0, 0]
-                    )
-                )
-
-                camera_x = float(tvec[0][0])
-                camera_y = float(tvec[1][0])
-
-                world_x, world_y, world_theta = camera_to_world(
-                    camera_x,
-                    camera_y,
-                    theta_deg
-                )
-
-                pose = {
-                    "marker_id": marker_id,
-                    "x": round(world_x, 2),
-                    "y": round(world_y, 2),
-                    "theta": round(
-                        math.degrees(world_theta), 2
-                    ),
-                    "timestamp": time.time()
-                }
-
-                poses[marker_id] = pose
-
-        markers[marker_id] = {
-            "cx": center_x,
-            "cy": center_y,
-            "yaw_rad": yaw_image,
-            "pose": pose
+        pose = {
+            "marker_id": marker_id,
+            "x": round(world_x, 2),
+            "y": round(world_y, 2),
+            "theta": round(theta_deg, 2),
+            "timestamp": time.time()
         }
 
+        poses[marker_id] = pose
+        markers[marker_id]["pose"] = pose
+
     return markers, poses
+
 
 
 # ============================================================
@@ -634,25 +656,14 @@ def wrap_angle(angle):
 # C++ A* PATH PLANNING
 # ============================================================
 
+
 def generate_cpp_path(robot_id, target_id):
     """
-    Gets the current robot pose and target marker pose.
+    Generate a route using the C++ A* planner.
 
-    Calls the compiled C++ planner:
-
-        Planner_Init(1)
-
-        Planner_GeneratePaths(
-            map_size,
-            robot_poses,
-            goal_poses
-        )
-
-    Expected result:
-        paths[0] = [
-            [x_mm, y_mm, theta_rad, time, tag],
-            ...
-        ]
+    Input coordinates: mm
+    Returned waypoint coordinates: mm
+    Heading: radians
     """
 
     robot_pose = get_latest_pose(robot_id)
@@ -672,21 +683,73 @@ def generate_cpp_path(robot_id, target_id):
     goal = pose_for_planner(target_pose)
 
     print("\n========== C++ PLANNER INPUT ==========")
+    print("Map:", MAP_SIZE_MM)
     print("Robot:", robot_id, start)
     print("Target:", target_id, goal)
 
-    # One robot is planned at a time.
+    # Validate coordinates before sending them to C++.
+    for label, pose in (("Robot", start), ("Target", goal)):
+        if not all(math.isfinite(float(v)) for v in pose):
+            raise RuntimeError(
+                f"{label} pose contains invalid coordinates."
+            )
+
+        if not (0 <= pose[0] <= MAP_SIZE_MM[0]):
+            raise RuntimeError(
+                f"{label} X coordinate {pose[0]:.1f} mm is outside "
+                f"the map (0 to {MAP_SIZE_MM[0]} mm)."
+            )
+
+        if not (0 <= pose[1] <= MAP_SIZE_MM[1]):
+            raise RuntimeError(
+                f"{label} Y coordinate {pose[1]:.1f} mm is outside "
+                f"the map (0 to {MAP_SIZE_MM[1]} mm)."
+            )
+
+    # Initialize the planner for one robot.
     planner.Planner_Init(1)
 
-    paths = planner.Planner_GeneratePaths(
-        MAP_SIZE_MM,
-        [start],
-        [goal]
+    map_size = [
+        float(MAP_SIZE_MM[0]),
+        float(MAP_SIZE_MM[1])
+    ]
+
+    robot_poses = [[
+        float(start[0]),
+        float(start[1]),
+        float(start[2])
+    ]]
+
+    goal_poses = [[
+        float(goal[0]),
+        float(goal[1]),
+        float(goal[2])
+    ]]
+
+    print("\n========== PLANNER ARGUMENTS ==========")
+    print("Map size:", map_size)
+    print("Robot poses:", robot_poses)
+    print("Goal poses:", goal_poses)
+
+    # Call the NEW three-argument C++ binding.
+    result = planner.Planner_GeneratePaths(
+        map_size,
+        robot_poses,
+        goal_poses
     )
+
+    # The current C++ binding returns an integer status.
+    if result != 0:
+        raise RuntimeError(
+            f"C++ path planning failed. Return code: {result}"
+        )
+
+    # Retrieve generated paths from C++.
+    paths = planner.Planner_GetPaths()
 
     if not paths or not paths[0]:
         raise RuntimeError(
-            "The C++ planner returned an empty path."
+            "C++ planner returned an empty path."
         )
 
     path = paths[0]
@@ -697,6 +760,8 @@ def generate_cpp_path(robot_id, target_id):
         print(index, point)
 
     return path
+
+
 
 
 # ============================================================

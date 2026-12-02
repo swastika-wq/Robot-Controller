@@ -661,3 +661,54 @@ def get_robot_coordinates_from_transformation_matrix(transformation_matrix):
     debugPrint("position_y: " + str(position_y))
 
     return rotation_degrees, rotation_radians, position_x, position_y
+
+def controller_get_navigation_data(robot_marker_id=10, goal_marker_id=7):
+    """
+    Returns:
+        robot_pose: (x, y, theta)
+        goal_pose:  (x, y, theta)
+
+    Returns (None, None) if either marker is missing.
+    """
+
+    global cv_initialized
+
+    # Initialize camera and workspace only once
+    if not cv_initialized:
+        cv_controller.cv_InitComputerVision()
+        cv_initialized = True
+
+    # Process a fresh camera frame
+    cv_controller.cv_runLocalizer()
+
+    # Get robot positions and corresponding marker IDs
+    robot_poses, robot_ids = (
+        cv_controller.cv_fiducial.cv_fiducial_getRobotPositions()
+    )
+
+    # Match robot marker ID with its position
+    robot_position_dict = {
+        int(marker_id): pose
+        for marker_id, pose in zip(robot_ids, robot_poses)
+    }
+
+    robot_pose = robot_position_dict.get(robot_marker_id)
+
+    # Get goal positions.
+    # The getter returns them in constants.GOAL_FIDUCIALS order.
+    goal_poses = cv_controller.cv_GetGoalFiducials()
+
+    goal_position_dict = {
+        int(marker_id): pose
+        for marker_id, pose in zip(constants.GOAL_FIDUCIALS, goal_poses)
+    }
+
+    goal_pose = goal_position_dict.get(goal_marker_id)
+
+    if robot_pose is None:
+        print("Robot marker", robot_marker_id, "not detected")
+
+    if goal_pose is None:
+        print("Goal marker", goal_marker_id, "not detected")
+
+    return robot_pose, goal_pose

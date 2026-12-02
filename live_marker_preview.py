@@ -3,7 +3,7 @@ import cv2 as cv
 from cv_fiducial import CV_Fiducial
 
 # Uses ROBOT_CAMERA_INDEX if set in PowerShell, otherwise defaults to 1
-camera_index = int(os.environ.get("ROBOT_CAMERA_INDEX", "1"))
+camera_index = int(os.environ.get("ROBOT_CAMERA_INDEX", "0"))
 
 cap = cv.VideoCapture(camera_index, cv.CAP_DSHOW)
 cap.set(cv.CAP_PROP_FRAME_WIDTH, 1920)
