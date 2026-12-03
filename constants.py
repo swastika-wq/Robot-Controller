@@ -96,8 +96,8 @@ CV_COLOR_LOOKUP = [(165, 165, 110),
 FIDUCIAL_WIDTH_MM = float(os.environ.get("ROBOT_FIDUCIAL_WIDTH_MM", "50")) # physical marker width
 
 CV_SANDBOX_IMAGE_BUFFER_PERCENT = 0.1 # How much extra to scale the image by when cropping the sandbox
-CV_SANDBOX_HEIGHT = 1500 # mm
-CV_SANDBOX_WIDTH = 2000 # mm
+CV_SANDBOX_HEIGHT = 840 # mm
+CV_SANDBOX_WIDTH = 900 # mm
 
 CAMERA_MATRIX = np.array([[2.03722817e+03, 0.00000000e+00, 1.50860597e+03], \
     [0.00000000e+00, 2.03842706e+03, 2.00969117e+03], \

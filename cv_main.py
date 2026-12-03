@@ -16,7 +16,7 @@ from constants import debugPrint
 from sklearn.cluster import KMeans
 import matplotlib.pyplot as plt
 import threading
-
+import math
     
 
 cvImage = None
@@ -99,24 +99,41 @@ class CV:
     def cv_getLatestSandboxImage(self):
         return self.latestSandboxImage
 
+
     def cv_runLocalizer(self):
         self.latestImageRaw = self._cv_CaptureImage()
 
         if self.latestImageRaw is None:
-            debugPrint("Computer Vision: No Image Captured")
+            print("[SAFETY] Camera image unavailable.")
+
+            self.latestSandboxImage = None
             self.cv_fiducial.cv_fiducial_markerDict.clear()
+
             return
 
-        self.latestSandboxImage = self.cv_fiducial.cv_fiducial_flattenSandboxImage(
-            self.latestImageRaw
+        # Re-detect all four corners using the current camera frame.
+        # Never continue using an old boundary if corner detection fails.
+        self.latestSandboxImage = (
+            self.cv_fiducial.cv_fiducial_setupSandbox(
+                self.latestImageRaw
+            )
         )
 
-        if constants.CV_LOCALIZE_ROBOTS_FIDUCIALS == False:
-            self._cv_GenerateRobotPositions(self.latestSandboxImage)
+        if self.latestSandboxImage is None:
+            print(
+                "[SAFETY] Warehouse boundary lost. "
+                "Robot movement must stop."
+            )
 
+            self.cv_fiducial.cv_fiducial_markerDict.clear()
+
+            return
+
+        # Localize the markers only inside the newly calibrated rectangle.
         self.cv_fiducial.cv_fiducial_generatePalletLocations(
             self.latestSandboxImage
         )
+
 
     def cv_GetRobotPositions(self):
         if constants.CV_LOCALIZE_ROBOTS_FIDUCIALS == False:
@@ -662,6 +679,7 @@ def get_robot_coordinates_from_transformation_matrix(transformation_matrix):
 
     return rotation_degrees, rotation_radians, position_x, position_y
 
+
 def controller_get_navigation_data(robot_marker_id=10, goal_marker_id=7):
     """
     Returns:
@@ -686,24 +704,20 @@ def controller_get_navigation_data(robot_marker_id=10, goal_marker_id=7):
         cv_controller.cv_fiducial.cv_fiducial_getRobotPositions()
     )
 
-    # Match robot marker ID with its position
+    # Match robot marker IDs with their positions
     robot_position_dict = {
         int(marker_id): pose
         for marker_id, pose in zip(robot_ids, robot_poses)
     }
 
-    robot_pose = robot_position_dict.get(robot_marker_id)
+    robot_pose = robot_position_dict.get(int(robot_marker_id))
 
-    # Get goal positions.
-    # The getter returns them in constants.GOAL_FIDUCIALS order.
-    goal_poses = cv_controller.cv_GetGoalFiducials()
+    # Get goal positions associated with their actual marker IDs
+    goal_position_dict = (
+        cv_controller.cv_fiducial.cv_fiducial_getGoalPositionsByID()
+    )
 
-    goal_position_dict = {
-        int(marker_id): pose
-        for marker_id, pose in zip(constants.GOAL_FIDUCIALS, goal_poses)
-    }
-
-    goal_pose = goal_position_dict.get(goal_marker_id)
+    goal_pose = goal_position_dict.get(int(goal_marker_id))
 
     if robot_pose is None:
         print("Robot marker", robot_marker_id, "not detected")

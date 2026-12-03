@@ -18,6 +18,31 @@ class CV_Fiducial:
         self.sandbox_height_mm = None
         self.sandbox_width_mm = None
 
+
+    def cv_fiducial_getGoalPositionsByID(self):
+        """
+        Return goal poses mapped to their actual ArUco marker IDs.
+        Missing markers are excluded without shifting other IDs.
+        """
+
+        goal_positions = {}
+
+        for marker_id in constants.GOAL_FIDUCIALS:
+
+            marker_data = self.cv_fiducial_markerDict.get(marker_id)
+
+            if marker_data is None:
+                continue
+
+            goal_positions[int(marker_id)] = (
+                float(marker_data[0]),
+                float(marker_data[1]),
+                float(marker_data[6])
+            )
+
+        return goal_positions
+
+
     def _build_aruco_detector(self):
         arucoDict = cv.aruco.getPredefinedDictionary(cv.aruco.DICT_4X4_50)
         arucoParams = cv.aruco.DetectorParameters()
@@ -206,22 +231,37 @@ class CV_Fiducial:
 
         return top_left_id, top_right_id, bottom_left_id, bottom_right_id
 
-    def cv_fiducial_flattenSandboxImage(self, image_frame, height=constants.CV_SANDBOX_WIDTH, width=constants.CV_SANDBOX_HEIGHT):
-        if self.sandbox_width_mm is not None and self.sandbox_height_mm is not None:
-            height = int(self.sandbox_height_mm)
-            width = int(self.sandbox_width_mm)
+    
+    def cv_fiducial_flattenSandboxImage(self, image_frame):
+        width = int(
+            self.sandbox_width_mm
+            if self.sandbox_width_mm is not None
+            else constants.CV_SANDBOX_WIDTH
+        )
 
-        buffer_pixels_height = int(height * constants.CV_SANDBOX_IMAGE_BUFFER_PERCENT / 2)
-        buffer_pixels_width = int(width * constants.CV_SANDBOX_IMAGE_BUFFER_PERCENT / 2)
+        height = int(
+            self.sandbox_height_mm
+            if self.sandbox_height_mm is not None
+            else constants.CV_SANDBOX_HEIGHT
+        )
+
+        buffer_width = int(
+            width * constants.CV_SANDBOX_IMAGE_BUFFER_PERCENT / 2
+        )
+        buffer_height = int(
+            height * constants.CV_SANDBOX_IMAGE_BUFFER_PERCENT / 2
+        )
 
         destination_corners = np.array([
-            [buffer_pixels_height, buffer_pixels_width],
-            [height - 1 + buffer_pixels_height, buffer_pixels_width],
-            [height - 1 + buffer_pixels_height, width - 1 + buffer_pixels_width],
-            [buffer_pixels_height, width - 1 + buffer_pixels_width]
+            [buffer_width, buffer_height],
+            [width - 1 + buffer_width, buffer_height],
+            [width - 1 + buffer_width, height - 1 + buffer_height],
+            [buffer_width, height - 1 + buffer_height]
         ], dtype="float32")
 
-        top_left_id, top_right_id, bottom_left_id, bottom_right_id = self._cv_fiducial_findCornerFiducialOrdering()
+        top_left_id, top_right_id, bottom_left_id, bottom_right_id = (
+            self._cv_fiducial_findCornerFiducialOrdering()
+        )
 
         fiducial_corners = np.array([
             self.cv_fiducial_cornerMarkerDict[top_left_id][0:2],
@@ -230,25 +270,105 @@ class CV_Fiducial:
             self.cv_fiducial_cornerMarkerDict[bottom_left_id][0:2]
         ], dtype="float32")
 
-        M = cv.getPerspectiveTransform(fiducial_corners, destination_corners)
+        M = cv.getPerspectiveTransform(
+            fiducial_corners,
+            destination_corners
+        )
+
         sandbox_image = cv.warpPerspective(
             image_frame,
             M,
-            (height + (buffer_pixels_height * 2), width + (buffer_pixels_width * 2))
+            (
+                width + buffer_width * 2,
+                height + buffer_height * 2
+            )
         )
 
         return sandbox_image
 
+
     def cv_fiducial_getGoalPositions(self):
         goalFiducialIDs = constants.GOAL_FIDUCIALS
-        foundGoalFiducialIDs = []
+        foundGoalFiducialPoses = []
+
+        width = int(
+            self.sandbox_width_mm
+            if self.sandbox_width_mm is not None
+            else constants.CV_SANDBOX_WIDTH
+        )
+
+        height = int(
+            self.sandbox_height_mm
+            if self.sandbox_height_mm is not None
+            else constants.CV_SANDBOX_HEIGHT
+        )
+
+        buffer_width = int(
+            width * constants.CV_SANDBOX_IMAGE_BUFFER_PERCENT / 2
+        )
+
+        buffer_height = int(
+            height * constants.CV_SANDBOX_IMAGE_BUFFER_PERCENT / 2
+        )
 
         for fiducialID in goalFiducialIDs:
-            if fiducialID in self.cv_fiducial_markerDict.keys():
-                pose = list(self.cv_fiducial_markerDict[fiducialID][0:2]) + [self.cv_fiducial_markerDict[fiducialID][6]]
-                foundGoalFiducialIDs.append(pose)
+            if fiducialID in self.cv_fiducial_markerDict:
+                marker = self.cv_fiducial_markerDict[fiducialID]
 
-        return foundGoalFiducialIDs
+                x_mm = float(marker[0]) - buffer_width
+                y_mm = float(marker[1]) - buffer_height
+                theta = float(marker[6])
+
+                foundGoalFiducialPoses.append([
+                    x_mm,
+                    y_mm,
+                    theta
+                ])
+
+        return foundGoalFiducialPoses
+
+
+    def cv_fiducial_getGoalPositionsByID(self):
+        goal_positions = {}
+
+        width = int(
+            self.sandbox_width_mm
+            if self.sandbox_width_mm is not None
+            else constants.CV_SANDBOX_WIDTH
+        )
+
+        height = int(
+            self.sandbox_height_mm
+            if self.sandbox_height_mm is not None
+            else constants.CV_SANDBOX_HEIGHT
+        )
+
+        buffer_width = int(
+            width * constants.CV_SANDBOX_IMAGE_BUFFER_PERCENT / 2
+        )
+
+        buffer_height = int(
+            height * constants.CV_SANDBOX_IMAGE_BUFFER_PERCENT / 2
+        )
+
+        for marker_id in constants.GOAL_FIDUCIALS:
+            marker = self.cv_fiducial_markerDict.get(marker_id)
+
+            if marker is None:
+                continue
+
+            x_mm = float(marker[0]) - buffer_width
+            y_mm = float(marker[1]) - buffer_height
+            theta = float(marker[6])
+
+            goal_positions[int(marker_id)] = (
+                x_mm,
+                y_mm,
+                theta
+            )
+
+        return goal_positions
+
 
     def cv_fiducial_getPalletPositions(self):
         palletFiducialIDs = constants.PALLET_FIDUCIALS
@@ -261,15 +381,47 @@ class CV_Fiducial:
 
         return foundPalletFiducialIDs
 
+ 
     def cv_fiducial_getRobotPositions(self):
         robotFiducialIDs = constants.ROBOT_FIDUCIALS
+
         foundRobotFiducialPoses = []
         foundRobotFiducialIds = []
 
+        width = int(
+            self.sandbox_width_mm
+            if self.sandbox_width_mm is not None
+            else constants.CV_SANDBOX_WIDTH
+        )
+
+        height = int(
+            self.sandbox_height_mm
+            if self.sandbox_height_mm is not None
+            else constants.CV_SANDBOX_HEIGHT
+        )
+
+        buffer_width = int(
+            width * constants.CV_SANDBOX_IMAGE_BUFFER_PERCENT / 2
+        )
+
+        buffer_height = int(
+            height * constants.CV_SANDBOX_IMAGE_BUFFER_PERCENT / 2
+        )
+
         for fiducialID in robotFiducialIDs:
-            if fiducialID in self.cv_fiducial_markerDict.keys():
-                pose = list(self.cv_fiducial_markerDict[fiducialID][0:2]) + [self.cv_fiducial_markerDict[fiducialID][6]]
-                foundRobotFiducialPoses.append(pose)
+            if fiducialID in self.cv_fiducial_markerDict:
+                marker = self.cv_fiducial_markerDict[fiducialID]
+
+                x_mm = float(marker[0]) - buffer_width
+                y_mm = float(marker[1]) - buffer_height
+                theta = float(marker[6])
+
+                foundRobotFiducialPoses.append([
+                    x_mm,
+                    y_mm,
+                    theta
+                ])
+
                 foundRobotFiducialIds.append(fiducialID)
 
         return foundRobotFiducialPoses, foundRobotFiducialIds
