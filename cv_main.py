@@ -17,6 +17,7 @@ from sklearn.cluster import KMeans
 import matplotlib.pyplot as plt
 import threading
 import math
+
     
 
 cvImage = None
@@ -99,41 +100,24 @@ class CV:
     def cv_getLatestSandboxImage(self):
         return self.latestSandboxImage
 
-
     def cv_runLocalizer(self):
         self.latestImageRaw = self._cv_CaptureImage()
 
         if self.latestImageRaw is None:
-            print("[SAFETY] Camera image unavailable.")
-
-            self.latestSandboxImage = None
+            debugPrint("Computer Vision: No Image Captured")
             self.cv_fiducial.cv_fiducial_markerDict.clear()
-
             return
 
-        # Re-detect all four corners using the current camera frame.
-        # Never continue using an old boundary if corner detection fails.
-        self.latestSandboxImage = (
-            self.cv_fiducial.cv_fiducial_setupSandbox(
-                self.latestImageRaw
-            )
+        self.latestSandboxImage = self.cv_fiducial.cv_fiducial_flattenSandboxImage(
+            self.latestImageRaw
         )
 
-        if self.latestSandboxImage is None:
-            print(
-                "[SAFETY] Warehouse boundary lost. "
-                "Robot movement must stop."
-            )
+        if constants.CV_LOCALIZE_ROBOTS_FIDUCIALS == False:
+            self._cv_GenerateRobotPositions(self.latestSandboxImage)
 
-            self.cv_fiducial.cv_fiducial_markerDict.clear()
-
-            return
-
-        # Localize the markers only inside the newly calibrated rectangle.
         self.cv_fiducial.cv_fiducial_generatePalletLocations(
             self.latestSandboxImage
         )
-
 
     def cv_GetRobotPositions(self):
         if constants.CV_LOCALIZE_ROBOTS_FIDUCIALS == False:
@@ -678,51 +662,3 @@ def get_robot_coordinates_from_transformation_matrix(transformation_matrix):
     debugPrint("position_y: " + str(position_y))
 
     return rotation_degrees, rotation_radians, position_x, position_y
-
-
-def controller_get_navigation_data(robot_marker_id=10, goal_marker_id=7):
-    """
-    Returns:
-        robot_pose: (x, y, theta)
-        goal_pose:  (x, y, theta)
-
-    Returns (None, None) if either marker is missing.
-    """
-
-    global cv_initialized
-
-    # Initialize camera and workspace only once
-    if not cv_initialized:
-        cv_controller.cv_InitComputerVision()
-        cv_initialized = True
-
-    # Process a fresh camera frame
-    cv_controller.cv_runLocalizer()
-
-    # Get robot positions and corresponding marker IDs
-    robot_poses, robot_ids = (
-        cv_controller.cv_fiducial.cv_fiducial_getRobotPositions()
-    )
-
-    # Match robot marker IDs with their positions
-    robot_position_dict = {
-        int(marker_id): pose
-        for marker_id, pose in zip(robot_ids, robot_poses)
-    }
-
-    robot_pose = robot_position_dict.get(int(robot_marker_id))
-
-    # Get goal positions associated with their actual marker IDs
-    goal_position_dict = (
-        cv_controller.cv_fiducial.cv_fiducial_getGoalPositionsByID()
-    )
-
-    goal_pose = goal_position_dict.get(int(goal_marker_id))
-
-    if robot_pose is None:
-        print("Robot marker", robot_marker_id, "not detected")
-
-    if goal_pose is None:
-        print("Goal marker", goal_marker_id, "not detected")
-
-    return robot_pose, goal_pose

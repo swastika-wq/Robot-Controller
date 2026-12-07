@@ -26,7 +26,7 @@ except ImportError as exc:
 
 ESP32_URL = os.environ.get(
     "ROBOT_3_URL",
-    "http://192.168.137.192"
+    "http://192.168.137.137"
 ).rstrip("/")
 
 DEFAULT_ROBOT_ID = 10
@@ -44,12 +44,19 @@ MARKER_SIZE_CM = 6.0
 CAMERA_INDEX = 0
 CALIB_FILE = "camera_calibration.npz"
 
+# Swap the robot's front and back.
+# True  = the old BACK of the robot is now its FRONT.
+# False = original behaviour.
+# This reverses the f/b commands AND turns the measured heading by 180 degrees,
+# so path following still drives toward the target.
+REVERSE_FRONT = True
+
 # Movement settings
-MOVE_SPEED = 200
+MOVE_SPEED = 250
 TURN_SPEED = 220
 
-FORWARD_BURST_MS = 200
-TURN_BURST_MS = 200
+FORWARD_BURST_MS = 140
+TURN_BURST_MS = 100
 
 # Command used when the angle error is positive.
 # If the robot turns AWAY from its target, swap these two values.
@@ -57,28 +64,53 @@ TURN_POSITIVE = "l"
 TURN_NEGATIVE = "r"
 
 # Path following
-WAYPOINT_TOLERANCE_CM = 3.0
-FINAL_WAYPOINT_TOLERANCE_CM = 2.0
-ANGLE_TOLERANCE_RAD = math.radians(15)
-MAX_WAYPOINT_TIME_S = 20.0
+WAYPOINT_TOLERANCE_CM = 4.0
+FINAL_WAYPOINT_TOLERANCE_CM = 5.0
+ANGLE_TOLERANCE_RAD = math.radians(12)
+MAX_WAYPOINT_TIME_S = 60.0
 
 # Final approach (stop within 5 mm, centre to centre)
 GOAL_CAPTURE_CM = 6.0       # this close to the goal, switch to slow pulses
 GOAL_TOLERANCE_CM = 0.5
-APPROACH_SPEED = 180        # raise if the motors do not move
-APPROACH_PULSE_MS = 30     # lower if the robot overshoots
-APPROACH_SETTLE_S = 0.9     # pause so the camera sees the new position
+APPROACH_SPEED = 200        # raise if the motors do not move
+APPROACH_PULSE_MS = 50      # lower if the robot overshoots
+APPROACH_SETTLE_S = 0.4     # pause so the camera sees the new position
 APPROACH_TIMEOUT_S = 45.0
 
+# Pallet pushing
+PALLET_IDS = (4, 5)             # marker IDs on the pallets
+PALLET_SIZE_CM = 5.0            # 50 mm x 50 mm
+ROBOT_HALF_LENGTH_CM = 5.0      # ASSUMED: robot marker centre to its pushing
+                                # front edge. Measure it and change this.
+STAGE_MARGIN_CM = 4.0           # gap left behind the pallet before pushing
+STAGE_TOLERANCE_CM = 1.5
+MAP_EDGE_MARGIN_CM = 4.0        # keep the robot this far from the map edge
+
+PUSH_SPEED = 200                # lower = gentler pushing
+PUSH_PULSE_MS = 120
+PUSH_TURN_PULSE_MS = 70
+PUSH_SETTLE_S = 0.35            # pause so the camera sees the new position
+PUSH_AIM_AHEAD_CM = 6.0
+PUSH_HEADING_TOL_RAD = math.radians(10)
+PUSH_MAX_SIDEWAYS_CM = 12.0     # reposition if the robot is further off the push line
+PUSH_LOOKAHEAD_CM = 3.0         # push toward the first waypoint further than this
+CONTACT_MARGIN_CM = 1.0         # stop the straight run this far short of touching
+PUSH_SLOW_ZONE_CM = 8.0         # slow down this far before touching the pallet
+PUSH_TOLERANCE_CM = 0.5         # stop when markers are this close
+PUSH_STALL_PULSES = 10          # pushes with no progress before giving up
+PUSH_LOST_TIMEOUT_S = 4.0
+PUSH_TIMEOUT_S = 180.0
+PUSH_MAX_REPOSITIONS = 3
+
 # Camera feedback timeout
-POSE_TIMEOUT_S = 1.0
+POSE_TIMEOUT_S = 1.5
 
 # Communication
 ACK_TIMEOUT = (1.5, 3.0)
 POSE_STREAM_INTERVAL_S = 0.30
 MIN_COMMAND_GAP_S = 0.15
 
-UNDISTORT_ALPHA = 0.3
+UNDISTORT_ALPHA = 0.5
 
 
 # ============================================================
@@ -126,6 +158,9 @@ def send_motion(robot_id, direction, speed, duration_ms):
     Expected firmware response:
         ACK:<sequence_number>
     """
+
+    if REVERSE_FRONT and direction in ("f", "b"):
+        direction = "b" if direction == "f" else "f"
 
     seq = next_sequence()
 
@@ -381,11 +416,17 @@ def detect_markers(frame):
         dx = float(edge_world[1][0] - edge_world[0][0])
         dy = float(edge_world[1][1] - edge_world[0][1])
 
+        theta_deg = math.degrees(math.atan2(dy, dx))
+
+        # Only the robot's heading flips; other markers keep theirs.
+        if REVERSE_FRONT and marker_id == DEFAULT_ROBOT_ID:
+            theta_deg = (theta_deg + 180.0 + 180.0) % 360.0 - 180.0
+
         pose = {
             "marker_id": marker_id,
             "x": round(float(center_world[0]), 2),
             "y": round(float(center_world[1]), 2),
-            "theta": round(math.degrees(math.atan2(dy, dx)), 2),
+            "theta": round(theta_deg, 2),
             "timestamp": time.time()
         }
 
@@ -862,6 +903,508 @@ def final_approach(robot_id, goal_x, goal_y, set_status):
 
 
 # ============================================================
+# PALLET PUSHING
+# ============================================================
+
+def segment_distance(px, py, ax, ay, bx, by):
+    """Shortest distance from point P to the segment A-B."""
+
+    abx, aby = bx - ax, by - ay
+    length2 = abx * abx + aby * aby
+
+    if length2 == 0:
+        return math.hypot(px - ax, py - ay)
+
+    t = ((px - ax) * abx + (py - ay) * aby) / length2
+    t = max(0.0, min(1.0, t))
+
+    return math.hypot(px - (ax + t * abx), py - (ay + t * aby))
+
+
+def inside_map(x_cm, y_cm):
+    margin = MAP_EDGE_MARGIN_CM
+
+    return (
+        margin <= x_cm <= MAP_SIZE_MM[0] / 10.0 - margin
+        and margin <= y_cm <= MAP_SIZE_MM[1] / 10.0 - margin
+    )
+
+
+def plan_staging_route(robot, pallet, goal):
+    """
+    Route (cm) to the point directly behind the pallet, on the line
+    from the target through the pallet. Where the straight line would
+    hit the pallet, the robot circles around it instead.
+
+    Returns a list of (x_cm, y_cm, tolerance_cm).
+    """
+
+    px, py = pallet
+    rx, ry = robot
+
+    dx, dy = goal[0] - px, goal[1] - py
+    distance = math.hypot(dx, dy)
+
+    if distance < 1e-6:
+        raise RuntimeError("Pallet and target are at the same place.")
+
+    ux, uy = dx / distance, dy / distance
+
+    radius = ROBOT_HALF_LENGTH_CM + PALLET_SIZE_CM / 2.0 + STAGE_MARGIN_CM
+
+    stage = (px - ux * radius, py - uy * radius)
+
+    if not inside_map(*stage):
+        raise RuntimeError(
+            "The pallet is too close to the map edge for the robot "
+            "to get behind it."
+        )
+
+    # Straight line is fine if it stays well clear of the pallet.
+    if (
+        math.hypot(rx - px, ry - py) > radius
+        and segment_distance(px, py, rx, ry, stage[0], stage[1])
+        >= radius * 0.85
+    ):
+        return [(stage[0], stage[1], STAGE_TOLERANCE_CM)]
+
+    # Otherwise move onto a circle round the pallet (the stage point
+    # is on that circle) and follow it to the stage point.
+    robot_angle = math.atan2(ry - py, rx - px)
+    stage_angle = math.atan2(-uy, -ux)
+    shortest = wrap_angle(stage_angle - robot_angle)
+    longest = shortest - math.copysign(2 * math.pi, shortest)
+
+    for sweep in (shortest, longest):
+        steps = max(1, math.ceil(abs(sweep) / math.radians(30)))
+
+        points = [
+            (
+                px + radius * math.cos(robot_angle + sweep * k / steps),
+                py + radius * math.sin(robot_angle + sweep * k / steps)
+            )
+            for k in range(steps + 1)
+        ]
+
+        if all(inside_map(x, y) for x, y in points):
+            route = [(x, y, WAYPOINT_TOLERANCE_CM) for x, y in points[:-1]]
+            route.append((stage[0], stage[1], STAGE_TOLERANCE_CM))
+            return route
+
+    raise RuntimeError(
+        "Cannot get around the pallet without leaving the map."
+    )
+
+
+def drive_to_point(robot_id, x_cm, y_cm, tolerance_cm, set_status):
+    """Turn, then drive (in short bursts) to a point. Centimetres."""
+
+    start = time.monotonic()
+
+    while True:
+
+        if navigation_cancelled():
+            set_status("Navigation cancelled.")
+            return False
+
+        if time.monotonic() - start > MAX_WAYPOINT_TIME_S:
+            set_status("Timed out moving to the pallet. Robot stopped.")
+            return False
+
+        pose = get_latest_pose(robot_id)
+
+        if pose is None:
+            send_stop(robot_id)
+            set_status("Robot pose lost. Waiting for camera...")
+            time.sleep(0.2)
+            continue
+
+        dx = x_cm - pose["x"]
+        dy = y_cm - pose["y"]
+        distance = math.hypot(dx, dy)
+
+        if distance <= tolerance_cm:
+            send_stop(robot_id)
+            return True
+
+        error = wrap_angle(
+            math.atan2(dy, dx) - math.radians(pose["theta"])
+        )
+
+        if abs(error) > ANGLE_TOLERANCE_RAD:
+            direction = TURN_POSITIVE if error > 0 else TURN_NEGATIVE
+            ok = send_motion(robot_id, direction, TURN_SPEED, TURN_BURST_MS)
+        else:
+            ok = send_motion(robot_id, "f", MOVE_SPEED, FORWARD_BURST_MS)
+
+        if not ok:
+            set_status("ESP32 communication failed. Robot stopped.")
+            return False
+
+        time.sleep(0.15)
+
+
+def push_pallet(robot_id, pallet_id, waypoints, goal_x, goal_y, set_status):
+    """
+    Push the pallet along the waypoints (cm) to the goal with the
+    robot's front, in slow pulses, until the two marker centres are
+    within PUSH_TOLERANCE_CM.
+
+    Returns (result, distance_cm). result is one of:
+        done, cancelled, lost, stalled, restage, timeout
+    """
+
+    deadline = time.monotonic() + PUSH_TIMEOUT_S
+    last_action = 0.0
+    best = None
+    no_progress = 0
+    lost_since = None
+    distance = None
+    progress = 0
+
+    try:
+        while time.monotonic() < deadline:
+
+            if navigation_cancelled():
+                return "cancelled", distance
+
+            robot = get_latest_pose(robot_id)
+            pallet = get_latest_pose(pallet_id)
+
+            if robot is None or pallet is None:
+                if lost_since is None:
+                    lost_since = time.monotonic()
+                    send_stop(robot_id)
+                    set_status("Robot or pallet marker lost. Waiting...")
+
+                if time.monotonic() - lost_since > PUSH_LOST_TIMEOUT_S:
+                    return "lost", distance
+
+                time.sleep(0.1)
+                continue
+
+            lost_since = None
+
+            # Only act on camera readings taken after the last pulse.
+            if min(robot["timestamp"], pallet["timestamp"]) <= last_action:
+                time.sleep(0.05)
+                continue
+
+            dx = goal_x - pallet["x"]
+            dy = goal_y - pallet["y"]
+            distance = math.hypot(dx, dy)
+
+            print(f"[PUSH] Pallet to target: {distance * 10:.1f} mm")
+
+            if distance <= PUSH_TOLERANCE_CM:
+                return "done", distance
+
+            # Push toward the first waypoint that is still further
+            # ahead of the pallet than the lookahead distance.
+            while progress < len(waypoints) - 1 and math.hypot(
+                waypoints[progress][0] - pallet["x"],
+                waypoints[progress][1] - pallet["y"]
+            ) <= PUSH_LOOKAHEAD_CM:
+                progress += 1
+
+            vx = waypoints[progress][0] - pallet["x"]
+            vy = waypoints[progress][1] - pallet["y"]
+            length = math.hypot(vx, vy)
+
+            if length < 1e-6:
+                vx, vy, length = dx, dy, distance
+
+            ux, uy = vx / length, vy / length
+
+            # Robot position relative to the pallet, split into
+            # "along the push line" and "sideways".
+            rx = robot["x"] - pallet["x"]
+            ry = robot["y"] - pallet["y"]
+            along = rx * ux + ry * uy
+            sideways = abs(rx * uy - ry * ux)
+
+            if along > 0:
+                set_status("Robot is beside or past the pallet. Repositioning.")
+                return "restage", distance
+
+            if sideways > PUSH_MAX_SIDEWAYS_CM:
+                set_status("Robot drifted off the push line. Repositioning.")
+                return "restage", distance
+
+            # Aim at a point on the push line just beyond the pallet.
+            # This also steers the robot back onto the line.
+            aim_x = pallet["x"] + ux * PUSH_AIM_AHEAD_CM
+            aim_y = pallet["y"] + uy * PUSH_AIM_AHEAD_CM
+
+            error = wrap_angle(
+                math.atan2(aim_y - robot["y"], aim_x - robot["x"])
+                - math.radians(robot["theta"])
+            )
+
+            if abs(error) > PUSH_HEADING_TOL_RAD:
+                direction = TURN_POSITIVE if error > 0 else TURN_NEGATIVE
+                ok = send_motion(
+                    robot_id, direction, TURN_SPEED, PUSH_TURN_PULSE_MS
+                )
+            else:
+                ok = send_motion(
+                    robot_id, "f", PUSH_SPEED, PUSH_PULSE_MS
+                )
+
+                # Progress is only judged on forward pushes.
+                if best is None or distance < best - 0.05:
+                    best = distance
+                    no_progress = 0
+                else:
+                    no_progress += 1
+
+                if no_progress >= PUSH_STALL_PULSES:
+                    return "stalled", distance
+
+            if not ok:
+                set_status("ESP32 communication failed. Robot stopped.")
+                return "lost", distance
+
+            time.sleep(PUSH_PULSE_MS / 1000.0 + PUSH_SETTLE_S)
+            last_action = time.time()
+
+        return "timeout", distance
+
+    finally:
+        send_stop(robot_id)
+
+
+def plan_push_waypoints(pallet, goal):
+    """
+    Waypoints (cm) for the pallet to travel from where it is to the
+    goal, from the C++ planner. Falls back to a straight line.
+    """
+
+    try:
+        path = generate_cpp_path(
+            0,
+            {"x": pallet[0], "y": pallet[1], "theta": 0.0},
+            0,
+            {"x": goal[0], "y": goal[1], "theta": 0.0}
+        )
+
+        points = [(float(w[0]) / 10.0, float(w[1]) / 10.0) for w in path]
+
+    except Exception as exc:
+        print("[PUSH] Planner not used, going straight:", exc)
+        points = []
+
+    if not points:
+        points = [goal]
+
+    points.append(goal)
+
+    return points
+
+
+def approach_pallet(robot_id, pallet_id, set_status):
+    """
+    Drive in a straight line at the pallet until the robot front is
+    nearly touching it. Returns True once there.
+    """
+
+    contact = (
+        ROBOT_HALF_LENGTH_CM + PALLET_SIZE_CM / 2.0 + CONTACT_MARGIN_CM
+    )
+
+    start = time.monotonic()
+    last_action = 0.0
+
+    try:
+        while True:
+
+            if navigation_cancelled():
+                set_status("Navigation cancelled.")
+                return False
+
+            if time.monotonic() - start > MAX_WAYPOINT_TIME_S:
+                set_status("Timed out driving to the pallet. Robot stopped.")
+                return False
+
+            robot = get_latest_pose(robot_id)
+            pallet = get_latest_pose(pallet_id)
+
+            if robot is None or pallet is None:
+                send_stop(robot_id)
+                set_status("Robot or pallet marker lost. Waiting...")
+                time.sleep(0.2)
+                continue
+
+            if min(robot["timestamp"], pallet["timestamp"]) <= last_action:
+                time.sleep(0.03)
+                continue
+
+            dx = pallet["x"] - robot["x"]
+            dy = pallet["y"] - robot["y"]
+            distance = math.hypot(dx, dy)
+
+            if distance <= contact:
+                return True
+
+            error = wrap_angle(
+                math.atan2(dy, dx) - math.radians(robot["theta"])
+            )
+
+            near = distance <= contact + PUSH_SLOW_ZONE_CM
+
+            if abs(error) > ANGLE_TOLERANCE_RAD:
+                direction = TURN_POSITIVE if error > 0 else TURN_NEGATIVE
+                ok = send_motion(
+                    robot_id, direction, TURN_SPEED, TURN_BURST_MS
+                )
+            elif near:
+                ok = send_motion(
+                    robot_id, "f", PUSH_SPEED, PUSH_PULSE_MS
+                )
+            else:
+                ok = send_motion(
+                    robot_id, "f", MOVE_SPEED, FORWARD_BURST_MS
+                )
+
+            if not ok:
+                set_status("ESP32 communication failed. Robot stopped.")
+                return False
+
+            time.sleep(0.15)
+            last_action = time.time()
+
+    finally:
+        send_stop(robot_id)
+
+
+def push_pallet_worker(robot_id, pallet_id, target_id, set_status):
+    """
+    Go round to the far side of the pallet, line up with the target,
+    then push the pallet until its marker is on the target marker.
+    """
+
+    if pallet_id not in PALLET_IDS:
+        set_status(f"Pallet ID must be one of {list(PALLET_IDS)}.")
+        return
+
+    if len({robot_id, pallet_id, target_id}) != 3:
+        set_status("Robot, pallet and target IDs must all be different.")
+        return
+
+    navigation_cancel_event.clear()
+
+    try:
+        robot = get_latest_pose(robot_id)
+        pallet = get_latest_pose(pallet_id)
+        target = get_latest_pose(target_id)
+
+        for name, marker_id, pose in (
+            ("Robot", robot_id, robot),
+            ("Pallet", pallet_id, pallet),
+            ("Target", target_id, target)
+        ):
+            if pose is None:
+                raise RuntimeError(
+                    f"{name} marker {marker_id} is not visible or is stale."
+                )
+
+        # Saved now: the pallet will cover the target marker at the end.
+        goal_x, goal_y = target["x"], target["y"]
+
+        print("\n========== PUSH COMMAND ==========")
+        print(f"Robot {robot_id}, pallet {pallet_id}, target {target_id}")
+
+        for attempt in range(PUSH_MAX_REPOSITIONS + 1):
+
+            robot = get_latest_pose(robot_id)
+            pallet = get_latest_pose(pallet_id)
+
+            if robot is None or pallet is None:
+                raise RuntimeError("Robot or pallet marker lost.")
+
+            if attempt == 0:
+                # Straight line to the pallet.
+                set_status("Driving straight to the pallet.")
+
+                if not approach_pallet(robot_id, pallet_id, set_status):
+                    return
+
+            else:
+                # Retry: go round to the far side first.
+                try:
+                    route = plan_staging_route(
+                        (robot["x"], robot["y"]),
+                        (pallet["x"], pallet["y"]),
+                        (goal_x, goal_y)
+                    )
+                except RuntimeError as exc:
+                    set_status(
+                        f"Stopped {distance * 10:.1f} mm from the target. "
+                        f"Cannot reposition: {exc}"
+                    )
+                    return
+
+                for index, (x, y, tolerance) in enumerate(route):
+                    set_status(
+                        f"Moving behind the pallet ({index + 1}/{len(route)})"
+                    )
+
+                    if not drive_to_point(
+                        robot_id, x, y, tolerance, set_status
+                    ):
+                        return
+
+            pallet = get_latest_pose(pallet_id)
+
+            if pallet is None:
+                raise RuntimeError("Pallet marker lost.")
+
+            waypoints = plan_push_waypoints(
+                (pallet["x"], pallet["y"]), (goal_x, goal_y)
+            )
+
+            set_status(
+                f"Pushing the pallet along {len(waypoints)} waypoints."
+            )
+
+            result, distance = push_pallet(
+                robot_id, pallet_id, waypoints, goal_x, goal_y, set_status
+            )
+
+            left = (
+                "" if distance is None else f" ({distance * 10:.1f} mm left)"
+            )
+
+            if result == "done":
+                set_status(
+                    f"Pallet delivered: {distance * 10:.1f} mm from target."
+                )
+                return
+
+            if result == "restage":
+                continue
+
+            messages = {
+                "cancelled": "Navigation cancelled.",
+                "lost": "Lost sight of a marker. Robot stopped.",
+                "stalled": "Pallet stopped getting closer" + left + ".",
+                "timeout": "Pushing timed out" + left + "."
+            }
+
+            set_status(messages.get(result, result))
+            return
+
+        set_status("Could not line up with the pallet. Robot stopped.")
+
+    except Exception as exc:
+        print("[PUSH ERROR]", exc)
+        set_status(f"Push error: {exc}")
+
+    finally:
+        send_stop(robot_id)
+
+
+# ============================================================
 # GOTO COMMAND WORKER
 # ============================================================
 
@@ -942,7 +1485,7 @@ def open_control_window():
     root = tk.Tk()
 
     root.title("Multi-Robot Warehouse Controller")
-    root.geometry("550x430")
+    root.geometry("550x450")
     root.resizable(False, False)
 
     status_var = tk.StringVar(
@@ -1014,6 +1557,7 @@ def open_control_window():
         text=(
             "Commands:\n"
             "goto 7  = Navigate to marker 7 using C++ A*\n"
+            "push 4 7 = Push pallet 4 onto marker 7\n"
             "f       = Forward\n"
             "b       = Backward\n"
             "l       = Turn left\n"
@@ -1068,6 +1612,32 @@ def open_control_window():
 
             run_background(
                 lambda: goto_marker_worker(robot_id, target_id, set_status)
+            )
+            return
+
+        if command == "push":
+
+            if len(parts) not in (2, 3):
+                set_status("Usage: push <pallet_id> [target_id]")
+                return
+
+            try:
+                pallet_id = int(parts[1])
+                target_id = (
+                    int(parts[2]) if len(parts) == 3 else PRINT_GOAL_ID
+                )
+            except ValueError:
+                set_status("IDs must be integers.")
+                return
+
+            if busy["value"]:
+                set_status("Robot is busy. Send x first.")
+                return
+
+            run_background(
+                lambda: push_pallet_worker(
+                    robot_id, pallet_id, target_id, set_status
+                )
             )
             return
 
@@ -1129,7 +1699,7 @@ def open_control_window():
             return
 
         set_status(
-            "Unknown command. Try: goto 7, f, b, l, r, x, ping, q"
+            "Unknown command. Try: goto 7, push 4 7, f, b, l, r, x, ping, q"
         )
 
     command_entry.bind("<Return>", submit_command)
@@ -1189,6 +1759,11 @@ def main():
     print("[SYSTEM] Robot ID:", DEFAULT_ROBOT_ID)
     print("[SYSTEM] ESP32:", ESP32_URL)
     print("[SYSTEM] Map:", MAP_SIZE_MM)
+    print(
+        "[SYSTEM] REVERSE_FRONT =", REVERSE_FRONT,
+        "(f/b swapped and heading turned 180 deg)" if REVERSE_FRONT
+        else "(original front)"
+    )
 
     threads = [
         threading.Thread(target=worker, daemon=True)
