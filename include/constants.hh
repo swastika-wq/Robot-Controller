@@ -78,16 +78,26 @@ constexpr double OBSTACLE_2_X = 60.0;
 constexpr double OBSTACLE_2_Y = 30.0;
 
 // A* settings
+#ifdef G_VALUE_WEIGHT
+#undef G_VALUE_WEIGHT
+#endif
 constexpr double G_VALUE_WEIGHT = 1.0;
+
+#ifdef H_VALUE_WEIGHT
+#undef H_VALUE_WEIGHT
+#endif
 constexpr double H_VALUE_WEIGHT = 1.0;
 
-constexpr double STRAIGHT_COST = 1.0;
-constexpr double DIAGONAL_COST = 1.41421356237;
+constexpr double STRAIGHT_COST = 1.41421356237;
+constexpr double DIAGONAL_COST = 1.3;
 
 constexpr double TIME_PER_CELL = 0.5;
 constexpr double MAX_SEARCH_TIME = 10.0;
 
 // Task assignment
+#ifdef USE_HEURISTIC
+#undef USE_HEURISTIC
+#endif
 constexpr bool USE_HEURISTIC = true;
 
 #endif

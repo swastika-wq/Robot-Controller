@@ -1,24 +1,10 @@
-/**
- * @file task_planner.hh
- * @author Prithu Pareek (ppareek@andrew.cmu.edu)
- * @brief
- * @version 0.1
- * @date 2022-10-07
- *
- * @copyright Copyright (c) 2022
- *
- */
-#ifndef G_VALUE_WEIGHT
-#define G_VALUE_WEIGHT 1.0
-#endif
-#ifndef H_VALUE_WEIGHT
-#define H_VALUE_WEIGHT 1.0
-#endif
-#ifndef USE_HEURISTIC
-#define USE_HEURISTIC 0
-#endif
+
 #ifndef TASK_PLANNER_HH
 #define TASK_PLANNER_HH
+
+// NOTE: G_VALUE_WEIGHT, H_VALUE_WEIGHT and USE_HEURISTIC are constexpr
+// constants in constants.hh. They used to be #defined here as well, which
+// turned the constants.hh declarations into "constexpr double 1.0 = 1.0;".
 
 #include <iostream>
 #include <vector>
@@ -26,48 +12,46 @@
 class TaskPlanner
 {
 public:
-    TaskPlanner(int num_robots);
-    ~TaskPlanner();
+    explicit TaskPlanner(int num_robots);
+    ~TaskPlanner() = default;
 
     /**
-     * @brief Returns the task assignment for the robots. Calls simple vs. heuristic task assignment based on the USE_HEURISTIC flag
-     *
-     * @param robot_poses
-     * @param pallet_and_goal_poses
-     * @return std::vector<int> A list of pallet indices for each robot. -1 if no task assigned.
+     * @brief Chooses the simple or heuristic assignment depending on
+     *        USE_HEURISTIC (constants.hh) and stores the result.
      */
-    void assign_pallets_to_robots(std::vector<std::vector<double>> robot_poses,
-                                  std::vector<std::vector<double>> pallet_and_goal_poses);
+    void assign_pallets_to_robots(
+        const std::vector<std::vector<double>>& robot_poses,
+        const std::vector<std::vector<double>>& object_and_goal_poses);
 
     /**
-     * @brief Returns the task assignment for the robots using a simple algorithm
-     *
-     * @param robot_poses
-     * @param pallet_and_goal_poses
-     * @return std::vector<int> A list of pallet indices for each robot. -1 if no task assigned.
+     * @brief Simple assignment: first free object for each robot.
+     * @return A list of object indices for each robot. -1 if no task assigned.
      */
-    std::vector<int> assign_pallets_to_robots_simple(std::vector<std::vector<double>> robot_poses,
-                                                     std::vector<std::vector<double>> pallet_and_goal_poses);
+    std::vector<int> assign_pallets_to_robots_simple(
+        const std::vector<std::vector<double>>& robot_poses,
+        const std::vector<std::vector<double>>& object_and_goal_poses);
 
     /**
-     * @brief Returns the task assignment for the robots using a euclidean distance algorithm
-     *
-     * @param robot_poses
-     * @param pallet_and_goal_poses
-     * @return std::vector<int> A list of pallet indices for each robot. -1 if no task assigned.
+     * @brief Euclidean-distance assignment: nearest free robot per object.
+     * @return A list of object indices for each robot. -1 if no task assigned.
      */
-    std::vector<int> assign_pallets_to_robots_heuristic(std::vector<std::vector<double>> robot_poses,
-                                                        std::vector<std::vector<double>> pallet_and_goal_poses);
+    std::vector<int> assign_pallets_to_robots_heuristic(
+        const std::vector<std::vector<double>>& robot_poses,
+        const std::vector<std::vector<double>>& object_and_goal_poses);
+
+    void mark_object_delivered(int object_id);
 
     void unassign_pallet_from_robot(int robot_id);
 
-    std::vector<int> get_task_assignments();
+    std::vector<int> get_task_assignments() const;
 
 private:
     int num_robots;
 
-    // vector of dropped off pallets
-    std::vector<int> dropped_off_pallets;
+    // Objects already delivered to their goal.
+    std::vector<int> delivered_objects;
+
+    // Object index assigned to each robot (-1 = none).
     std::vector<int> task_assignments;
 };
 

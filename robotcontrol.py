@@ -3,7 +3,6 @@ import os
 import time
 import threading
 from pathlib import Path
-import tkinter as tk
 
 import cv2 as cv
 import numpy as np
@@ -26,7 +25,7 @@ except ImportError as exc:
 
 ESP32_URL = os.environ.get(
     "ROBOT_3_URL",
-    "http://192.168.137.137"
+    "http://192.168.137.90"
 ).rstrip("/")
 
 DEFAULT_ROBOT_ID = 10
@@ -49,7 +48,27 @@ CALIB_FILE = "camera_calibration.npz"
 # False = original behaviour.
 # This reverses the f/b commands AND turns the measured heading by 180 degrees,
 # so path following still drives toward the target.
-REVERSE_FRONT = True
+REVERSE_FRONT = False
+
+# Manual buttons / keys / f-b-l-r console commands. Maps the button pressed
+# -> the direction handed to send_motion(). Leave as identity unless the
+# motor test (dashboard) proves a pair is wired the other way round; the
+# firmware also has LEFT_MOTOR_INVERT / RIGHT_MOTOR_INVERT for that.
+MANUAL_DIRECTION_MAP = {
+    "f": "f",
+    "b": "b",
+    "l": "r",       # Left button turns the car left: the firmware's "l"
+    "r": "l"        # command turns it right, so the buttons are swapped here
+}                   # (goto/push keep using the firmware letters directly)
+
+# Battery: 8.4 V is a full pack = 100 %
+BATTERY_FULL_V = 8.4
+
+
+def battery_percent(volts):
+    """Battery charge in percent: 8.4 V (full) = 100 %."""
+
+    return max(0.0, min(100.0, float(volts) / BATTERY_FULL_V * 100.0))
 
 # Movement settings
 MOVE_SPEED = 250
@@ -151,6 +170,85 @@ def next_sequence():
 # ESP32 COMMUNICATION
 # ============================================================
 
+command_lock = threading.Lock()
+last_command = None      # last move / motor-test command and its result
+last_stop = None         # last stop command and its result
+
+latest_status = None     # last /status JSON from the ESP32
+latest_status_time = 0.0
+latest_status_error = ""
+status_lock = threading.Lock()
+
+
+def record_command(kind, **info):
+    """Remember what was sent and what came back (shown by the decoder)."""
+
+    global last_command, last_stop
+
+    info["kind"] = kind
+    info["t"] = time.time()
+
+    with command_lock:
+        if kind == "stop":
+            last_stop = info
+        else:
+            last_command = info
+
+
+def _post_command(payload, kind, label, speed, duration_ms):
+    """POST one command to the ESP32 and record the outcome."""
+
+    seq = int(payload["seq"])
+    expected_ack = f"ACK:{seq}"
+    started = time.time()
+
+    info = {
+        "label": label, "seq": seq, "speed": speed,
+        "dur_ms": duration_ms, "robot_id": payload.get("id"),
+        "ok": False, "http": None, "body": "", "error": "",
+        "latency_ms": None
+    }
+
+    try:
+        with request_lock:
+            response = requests.post(
+                ESP32_URL + "/",
+                data=payload,
+                headers={"Connection": "close"},
+                timeout=ACK_TIMEOUT
+            )
+
+        body = response.text.strip()
+
+        info["http"] = response.status_code
+        info["body"] = body
+        info["latency_ms"] = int((time.time() - started) * 1000)
+
+        if response.status_code == 200 and body == expected_ack:
+            info["ok"] = True
+            record_command(kind, **info)
+            print(f"[ACK OK] {label} -> {body}")
+            time.sleep(MIN_COMMAND_GAP_S)
+            return True
+
+        record_command(kind, **info)
+        print(
+            f"[ACK ERROR] HTTP {response.status_code}, "
+            f"received '{body}', expected '{expected_ack}'"
+        )
+        return False
+
+    except requests.RequestException as exc:
+        info["error"] = (
+            "timeout" if isinstance(
+                exc, (requests.ConnectTimeout, requests.ReadTimeout)
+            ) else type(exc).__name__
+        )
+        record_command(kind, **info)
+        print(f"[ESP32 ERROR] {exc}")
+        return False
+
+
 def send_motion(robot_id, direction, speed, duration_ms):
     """
     Send a movement or stop command to the ESP32.
@@ -175,33 +273,31 @@ def send_motion(robot_id, direction, speed, duration_ms):
         payload["speed"] = int(speed)
         payload["dur_ms"] = int(duration_ms)
 
-    expected_ack = f"ACK:{seq}"
+    return _post_command(
+        payload,
+        "stop" if direction == "stop" else "move",
+        direction, int(speed), int(duration_ms)
+    )
 
-    try:
-        with request_lock:
-            response = requests.post(
-                ESP32_URL + "/",
-                data=payload,
-                headers={"Connection": "close"},
-                timeout=ACK_TIMEOUT
-            )
 
-        body = response.text.strip()
+def send_motor_test(robot_id, left, right, duration_ms):
+    """Drive the left/right motors separately (-255..255 each)."""
 
-        if response.status_code == 200 and body == expected_ack:
-            print(f"[ACK OK] {direction} -> {body}")
-            time.sleep(MIN_COMMAND_GAP_S)
-            return True
+    seq = next_sequence()
 
-        print(
-            f"[ACK ERROR] HTTP {response.status_code}, "
-            f"received '{body}', expected '{expected_ack}'"
-        )
-        return False
+    payload = {
+        "id": str(robot_id),
+        "dtype": "motor",
+        "seq": str(seq),
+        "l": int(left),
+        "r": int(right),
+        "dur_ms": int(duration_ms)
+    }
 
-    except requests.RequestException as exc:
-        print(f"[ESP32 ERROR] {exc}")
-        return False
+    return _post_command(
+        payload, "motor", f"motor l={left} r={right}",
+        max(abs(int(left)), abs(int(right))), int(duration_ms)
+    )
 
 
 def send_stop(robot_id):
@@ -239,6 +335,59 @@ def send_pose_to_esp32(pose):
     except requests.RequestException as exc:
         print(f"[POSE ERROR] {exc}")
         return False
+
+
+def set_esp32_address(text):
+    """Change the ESP32 address at runtime (IP or name, e.g. parrot-robot3.local)."""
+
+    global ESP32_URL
+
+    text = text.strip().rstrip("/")
+
+    if not text:
+        return False
+
+    if not text.startswith("http"):
+        text = "http://" + text
+
+    ESP32_URL = text
+    print("[SYSTEM] ESP32 address set to", ESP32_URL)
+    return True
+
+
+def esp32_status():
+    """
+    Quiet check used by the dashboard. Returns the firmware's /status
+    JSON as a dict, or None when the ESP32 cannot be reached. The result
+    is also stored for the on-video decoder.
+    """
+
+    global latest_status, latest_status_time, latest_status_error
+
+    try:
+        response = requests.get(ESP32_URL + "/status", timeout=1.0)
+
+        if response.status_code != 200:
+            raise ValueError(f"HTTP {response.status_code}")
+
+        data = response.json()
+
+        with status_lock:
+            latest_status = data
+            latest_status_time = time.time()
+            latest_status_error = ""
+
+        return data
+
+    except (requests.RequestException, ValueError) as exc:
+        with status_lock:
+            latest_status_error = (
+                "timeout" if isinstance(
+                    exc, (requests.ConnectTimeout, requests.ReadTimeout)
+                ) else type(exc).__name__ + ": " + str(exc)[:60]
+            )
+
+        return None
 
 
 def ping_esp32():
@@ -560,63 +709,295 @@ def pose_stream_worker():
 
 
 # ============================================================
-# CAMERA DISPLAY
+# CAMERA OVERLAY (drawn onto frames shown in the dashboard)
 # ============================================================
 
-def camera_display_worker():
-    window_name = "Warehouse Robot Camera"
+def annotate_frame(frame, markers):
+    """Draw marker circles and labels on a copy of the frame."""
 
-    while not stop_event.is_set():
+    frame = frame.copy()
 
-        with frame_lock:
-            frame = (
-                None if latest_frame is None
-                else latest_frame.copy()
+    for marker_id, info in markers.items():
+
+        x = int(info["cx"])
+        y = int(info["cy"])
+
+        color = (0, 255, 0) if marker_id == DEFAULT_ROBOT_ID else (255, 200, 0)
+
+        cv.circle(frame, (x, y), 14, color, 2)
+
+        pose = info["pose"]
+
+        if pose is not None:
+            label = f"ID {marker_id} ({pose['x']:.1f}, {pose['y']:.1f}) cm"
+        else:
+            label = f"ID {marker_id}"
+
+        cv.putText(
+            frame, label, (x + 15, y - 10),
+            cv.FONT_HERSHEY_SIMPLEX, 0.55, color, 2
+        )
+
+    return frame
+
+
+
+# ============================================================
+# DECODER: explains on screen why the robot is not moving
+# ============================================================
+
+def diagnose(dash_robot_id, busy):
+    """
+    Combine everything known (ESP32 /status, the last command and its
+    reply, battery, camera) into a verdict and a list of findings.
+
+    Returns (verdict_level, verdict_text, findings) where each finding
+    is (level, text) and level is "ok", "warn", "err" or "info".
+    """
+
+    now = time.time()
+    findings = []
+
+    def add(level, text):
+        findings.append((level, text))
+
+    with status_lock:
+        st = None if latest_status is None else dict(latest_status)
+        st_age = now - latest_status_time if latest_status else None
+        st_err = latest_status_error
+
+    with command_lock:
+        cmd = None if last_command is None else dict(last_command)
+        stop = None if last_stop is None else dict(last_stop)
+
+    link_up = st is not None and st_age is not None and st_age < 4.0
+
+    # ---- 1. Network link -------------------------------------------
+    if not link_up:
+        why = st_err or "no reply"
+        add("err", f"ESP32 NOT REACHABLE at {ESP32_URL} ({why}).")
+        add("info", "Fix: same Wi-Fi/hotspot as the PC? new IP (see serial "
+                    "monitor)? car powered? Windows firewall?")
+    else:
+        rssi = st.get("rssi")
+        add("ok", f"ESP32 online (uptime {st.get('uptime_s', '?')} s, "
+                  f"Wi-Fi {rssi} dBm).")
+
+        if isinstance(rssi, (int, float)) and rssi < -78:
+            add("warn", "Wi-Fi signal is weak: commands may be dropped or slow.")
+
+    # ---- 2. Robot ID -----------------------------------------------
+    if link_up:
+        fw_id = st.get("robot_id")
+
+        if dash_robot_id not in (0, fw_id):
+            add("err", f"ID MISMATCH: dashboard robot ID {dash_robot_id} but "
+                       f"firmware ID {fw_id}. The car ACKs but IGNORES the command.")
+        else:
+            add("ok", f"Robot ID matches (firmware {fw_id}).")
+
+        if st.get("cmd_ignored", 0):
+            add("warn", f"Firmware ignored {st['cmd_ignored']} command(s) "
+                        "meant for a different robot ID.")
+
+    # ---- 3. Last command and its reply -----------------------------
+    if cmd is None:
+        add("info", "No move command sent yet - press Fwd / a wheel button.")
+    else:
+        ago = now - cmd["t"]
+        head = (
+            f"Last cmd: {cmd['label']} speed {cmd['speed']} "
+            f"{cmd['dur_ms']} ms ({ago:.0f}s ago)"
+        )
+
+        if cmd["ok"]:
+            add("ok", f"{head} -> ACK in {cmd['latency_ms']} ms.")
+
+            if cmd["latency_ms"] and cmd["latency_ms"] > 800:
+                add("warn", "ACK was slow (>0.8 s): poor Wi-Fi or ESP32 busy.")
+
+            if cmd["dur_ms"] < 80 and cmd["kind"] == "move":
+                add("warn", f"Burst only {cmd['dur_ms']} ms: too short to see.")
+        elif cmd["error"]:
+            add("err", f"{head} -> FAILED: {cmd['error']} (no reply from car).")
+        else:
+            body = cmd["body"] or "(empty)"
+            meaning = {
+                "ERR:LOW_BATTERY": "low-battery cutoff is blocking motors",
+                "ERR:BAD_DIR": "firmware did not understand the direction",
+                "ERR:UNKNOWN_DTYPE": "firmware does not know this command type",
+            }
+            note = next(
+                (v for k, v in meaning.items() if body.startswith(k)),
+                "unexpected reply"
             )
+            add("err", f"{head} -> HTTP {cmd['http']} '{body}': {note}.")
 
-            markers = dict(detected_markers)
+    # ---- 4. Did the firmware actually run it? ----------------------
+    if link_up and cmd is not None and cmd["ok"]:
+        ls = st.get("last_sequence", -1)
 
-        if frame is not None:
+        if ls < cmd["seq"] and now - cmd["t"] > 1.2 \
+                and latest_status_time > cmd["t"] + 0.5:
+            add("err", f"Firmware never accepted seq {cmd['seq']} "
+                       f"(its last accepted is {ls}): command was ignored.")
 
-            for marker_id, info in markers.items():
+        drive_age = st.get("drive_age_ms", -1)
+        lp, rp = st.get("left_pwm", 0), st.get("right_pwm", 0)
 
-                x = int(info["cx"])
-                y = int(info["cy"])
+        if drive_age < 0:
+            add("err", "Firmware has NEVER driven the motors since boot.")
+        else:
+            peak = max(abs(lp), abs(rp))
 
-                if marker_id == DEFAULT_ROBOT_ID:
-                    color = (0, 255, 0)
-                else:
-                    color = (255, 200, 0)
+            if peak == 0:
+                add("err", "Firmware applied motor PWM 0 / 0: speed was scaled "
+                           "to zero (battery cutoff or speed setting).")
+            else:
+                add("ok", f"Motors last driven: left {lp:+d}, right {rp:+d} "
+                          f"PWM ({drive_age / 1000:.1f}s ago).")
 
-                cv.circle(frame, (x, y), 14, color, 2)
+                if peak < 100:
+                    add("warn", f"PWM {peak} is low: motors may not overcome "
+                                "friction. Raise MOVE_SPEED.")
 
-                pose = info["pose"]
+            add("info", f"Speed scale {st.get('speed_scale', 1.0):.2f}x "
+                        f"(constant-speed vs battery), moving="
+                        f"{st.get('moving')}.")
 
-                if pose is not None:
-                    label = (
-                        f"ID {marker_id} "
-                        f"({pose['x']:.1f}, {pose['y']:.1f}) cm"
-                    )
-                else:
-                    label = f"ID {marker_id}"
+    # ---- 5. Battery and driver -------------------------------------
+    if link_up:
+        volts = st.get("battery_v", 0.0)
+        pct = battery_percent(volts)
 
-                cv.putText(
-                    frame,
-                    label,
-                    (x + 15, y - 10),
-                    cv.FONT_HERSHEY_SIMPLEX,
-                    0.55,
-                    color,
-                    2
-                )
+        if st.get("low_battery"):
+            add("err", f"LOW-BATTERY CUTOFF active at {volts:.2f} V: motors "
+                       "disabled until above 5.3 V.")
+        elif volts < 3.0:
+            add("warn", "Battery sensor reads ~0 V: divider/battery not "
+                        "connected (USB only) - motors have no power.")
+        else:
+            add("ok", f"Battery {volts:.2f} V ({pct:.0f}%).")
 
-            cv.imshow(window_name, frame)
+            if pct < 20:
+                add("warn", "Battery below 20%: motors may be weak.")
 
-        if cv.waitKey(20) & 0xFF == ord("q"):
-            stop_event.set()
-            break
+        if st.get("stby") == 0:
+            add("err", "Motor driver STBY pin is LOW: TB6612 is in standby "
+                       "(cutoff, or GPIO 23 wiring).")
+        else:
+            add("ok", "Motor driver STBY pin is HIGH (driver enabled).")
 
-    cv.destroyAllWindows()
+        if st.get("cmd_blocked", 0):
+            add("warn", f"{st['cmd_blocked']} command(s) were blocked by the "
+                        "low-battery cutoff.")
+
+    # ---- 6. PC side ------------------------------------------------
+    if busy:
+        add("warn", "PC is BUSY with another command (goto/push/move): new "
+                    "buttons are refused. Press STOP.")
+
+    if stop is not None and not stop["ok"]:
+        add("warn", "Last STOP command failed - car may still be running.")
+
+    robot = get_latest_pose(dash_robot_id)
+
+    if robot is None:
+        add("warn", f"Camera: robot marker {dash_robot_id} not visible - "
+                    "goto/push cannot run (manual drive still works).")
+    else:
+        add("ok", f"Camera sees robot at ({robot['x']:.1f}, {robot['y']:.1f}) cm.")
+
+    if world_homography is None:
+        add("warn", "Camera: corner markers 0-3 not all seen yet, so there "
+                    "is no map for navigation.")
+
+    # ---- Verdict ---------------------------------------------------
+    errors = [t for l, t in findings if l == "err"]
+    warns = [t for l, t in findings if l == "warn"]
+
+    if errors:
+        verdict = ("err", "WHY NOT MOVING: " + errors[0])
+    elif cmd is None:
+        verdict = ("info", "Waiting for a command. Everything checked so far is OK.")
+    elif warns:
+        verdict = ("warn", "Possible issue: " + warns[0])
+    else:
+        verdict = (
+            "ok",
+            "Commands reach the car and the firmware drives the motors. If "
+            "the wheels still do not turn: check motor power (TB6612 VM), "
+            "GND, PWMA/PWMB and AIN/BIN wiring."
+        )
+
+    return verdict[0], verdict[1], findings
+
+
+DIAG_COLORS = {                       # BGR
+    "ok": (90, 200, 90),
+    "warn": (0, 190, 255),
+    "err": (70, 70, 255),
+    "info": (210, 210, 210)
+}
+
+
+def wrap_text(text, width):
+    """Split text into lines of at most `width` characters."""
+
+    words, lines, line = text.split(), [], ""
+
+    for word in words:
+        if len(line) + len(word) + 1 > width and line:
+            lines.append(line)
+            line = word
+        else:
+            line = (line + " " + word).strip()
+
+    if line:
+        lines.append(line)
+
+    return lines or [""]
+
+
+def draw_diagnostics(frame, verdict, findings):
+    """Draw the decoder panel on the (already resized) video frame."""
+
+    height, width = frame.shape[:2]
+
+    scale = 0.45 if width >= 560 else 0.38
+    line_h = int(22 * scale / 0.45)
+    char_w = 8.2 * scale / 0.45
+    max_chars = max(20, int((width - 40) / char_w))
+
+    rows = []                                   # (color, text)
+
+    level, text = verdict
+    for i, part in enumerate(wrap_text(text, max_chars - 2)):
+        rows.append((DIAG_COLORS[level], ("> " if i == 0 else "  ") + part, True))
+
+    for level, text in findings:
+        mark = {"ok": "[ok] ", "warn": "[!] ", "err": "[X] ", "info": "[i] "}[level]
+        for i, part in enumerate(wrap_text(text, max_chars - 6)):
+            rows.append((DIAG_COLORS[level], (mark if i == 0 else "     ") + part, False))
+
+    # Keep the panel inside the frame.
+    max_rows = max(3, (height - 20) // line_h)
+    rows = rows[:max_rows]
+
+    panel_h = line_h * len(rows) + 12
+    overlay = frame.copy()
+    cv.rectangle(overlay, (6, 6), (width - 6, 6 + panel_h), (0, 0, 0), -1)
+    cv.addWeighted(overlay, 0.62, frame, 0.38, 0, frame)
+
+    y = 6 + line_h
+    for color, text, bold in rows:
+        cv.putText(
+            frame, text, (14, y), cv.FONT_HERSHEY_SIMPLEX,
+            scale, color, 2 if bold else 1, cv.LINE_AA
+        )
+        y += line_h
+
+    return frame
 
 
 # ============================================================
@@ -1477,327 +1858,15 @@ def goto_marker_worker(robot_id, target_id, set_status):
 
 
 # ============================================================
-# TKINTER CONTROL WINDOW
+# ENTRY POINT (kept so `python robotcontrol.py` still works)
 # ============================================================
-
-def open_control_window():
-
-    root = tk.Tk()
-
-    root.title("Multi-Robot Warehouse Controller")
-    root.geometry("550x450")
-    root.resizable(False, False)
-
-    status_var = tk.StringVar(
-        value="Ready. Enter: goto <target_marker_id>"
-    )
-
-    robot_id_var = tk.StringVar(value=str(DEFAULT_ROBOT_ID))
-
-    busy = {"value": False}
-
-    def get_robot_id():
-        try:
-            return int(robot_id_var.get())
-        except ValueError:
-            return DEFAULT_ROBOT_ID
-
-    def set_status(message):
-        print(f"[STATUS] {message}")
-
-        try:
-            root.after(0, lambda: status_var.set(message))
-        except (tk.TclError, RuntimeError):
-            pass
-
-    # --------------------------------------------------------
-    # Run commands in background threads
-    # --------------------------------------------------------
-
-    def run_background(function):
-
-        if busy["value"]:
-            set_status("Another command is running.")
-            return
-
-        busy["value"] = True
-
-        def worker():
-            try:
-                function()
-            finally:
-                busy["value"] = False
-
-        threading.Thread(target=worker, daemon=True).start()
-
-    # --------------------------------------------------------
-    # Layout
-    # --------------------------------------------------------
-
-    tk.Label(
-        root,
-        text="Multi-Robot Warehouse Controller",
-        font=("Segoe UI", 15, "bold")
-    ).pack(pady=10)
-
-    id_frame = tk.Frame(root)
-    id_frame.pack(pady=5)
-
-    tk.Label(id_frame, text="Robot Marker ID:").pack(side=tk.LEFT, padx=5)
-
-    tk.Entry(
-        id_frame,
-        textvariable=robot_id_var,
-        width=8,
-        font=("Consolas", 12)
-    ).pack(side=tk.LEFT)
-
-    tk.Label(
-        root,
-        text=(
-            "Commands:\n"
-            "goto 7  = Navigate to marker 7 using C++ A*\n"
-            "push 4 7 = Push pallet 4 onto marker 7\n"
-            "f       = Forward\n"
-            "b       = Backward\n"
-            "l       = Turn left\n"
-            "r       = Turn right\n"
-            "x       = Stop robot\n"
-            "ping    = Test ESP32 connection\n"
-            "q       = Exit"
-        ),
-        justify=tk.LEFT,
-        font=("Consolas", 10)
-    ).pack(pady=8)
-
-    command_entry = tk.Entry(root, width=32, font=("Consolas", 13))
-    command_entry.pack(pady=5)
-    command_entry.focus_set()
-
-    # --------------------------------------------------------
-    # Submit command
-    # --------------------------------------------------------
-
-    def submit_command(event=None):
-
-        raw = command_entry.get().strip().lower()
-        command_entry.delete(0, tk.END)
-
-        if not raw:
-            return
-
-        parts = raw.split()
-        command = parts[0]
-        robot_id = get_robot_id()
-
-        if command in ("q", "quit", "exit"):
-            close_window()
-            return
-
-        if command == "goto":
-
-            if len(parts) != 2:
-                set_status("Usage: goto <target_marker_id>")
-                return
-
-            try:
-                target_id = int(parts[1])
-            except ValueError:
-                set_status("Target ID must be an integer.")
-                return
-
-            if busy["value"]:
-                set_status("Robot is busy. Send x first.")
-                return
-
-            run_background(
-                lambda: goto_marker_worker(robot_id, target_id, set_status)
-            )
-            return
-
-        if command == "push":
-
-            if len(parts) not in (2, 3):
-                set_status("Usage: push <pallet_id> [target_id]")
-                return
-
-            try:
-                pallet_id = int(parts[1])
-                target_id = (
-                    int(parts[2]) if len(parts) == 3 else PRINT_GOAL_ID
-                )
-            except ValueError:
-                set_status("IDs must be integers.")
-                return
-
-            if busy["value"]:
-                set_status("Robot is busy. Send x first.")
-                return
-
-            run_background(
-                lambda: push_pallet_worker(
-                    robot_id, pallet_id, target_id, set_status
-                )
-            )
-            return
-
-        if command in ("stop", "x"):
-
-            navigation_cancel_event.set()
-
-            # Always send stop at once, even if a command is running.
-            threading.Thread(
-                target=send_stop,
-                args=(robot_id,),
-                daemon=True
-            ).start()
-
-            set_status("Stop command sent.")
-            return
-
-        if command == "ping":
-
-            run_background(
-                lambda: set_status(
-                    "ESP32 reachable."
-                    if ping_esp32()
-                    else "ESP32 ping failed."
-                )
-            )
-            return
-
-        if command in ("f", "b", "l", "r"):
-
-            duration = 0.4
-
-            if len(parts) >= 2:
-                try:
-                    duration = float(parts[1])
-                except ValueError:
-                    set_status("Duration must be a number.")
-                    return
-
-            if busy["value"]:
-                set_status("Robot is busy. Send x first.")
-                return
-
-            def manual_move():
-                ok = send_motion(
-                    robot_id,
-                    command,
-                    MOVE_SPEED,
-                    int(duration * 1000)
-                )
-
-                set_status(
-                    "Movement command acknowledged."
-                    if ok
-                    else "Movement command failed."
-                )
-
-            run_background(manual_move)
-            return
-
-        set_status(
-            "Unknown command. Try: goto 7, push 4 7, f, b, l, r, x, ping, q"
-        )
-
-    command_entry.bind("<Return>", submit_command)
-
-    tk.Button(
-        root,
-        text="Send Command",
-        width=18,
-        command=submit_command
-    ).pack(pady=5)
-
-    tk.Label(
-        root,
-        textvariable=status_var,
-        wraplength=510,
-        justify=tk.CENTER,
-        fg="#1f5aa6",
-        font=("Segoe UI", 9)
-    ).pack(pady=10)
-
-    # --------------------------------------------------------
-    # Close window
-    # --------------------------------------------------------
-
-    def close_window():
-
-        global continuous_pose_send
-
-        navigation_cancel_event.set()
-        stop_event.set()
-        continuous_pose_send = False
-
-        try:
-            send_stop(get_robot_id())
-        except Exception:
-            pass
-
-        root.destroy()
-
-    root.protocol("WM_DELETE_WINDOW", close_window)
-
-    root.mainloop()
-
-
-# ============================================================
-# MAIN
-# ============================================================
-
-def main():
-
-    global continuous_pose_send
-
-    print("======================================")
-    print(" MULTI-ROBOT WAREHOUSE CONTROLLER")
-    print("======================================")
-
-    print("[SYSTEM] Robot ID:", DEFAULT_ROBOT_ID)
-    print("[SYSTEM] ESP32:", ESP32_URL)
-    print("[SYSTEM] Map:", MAP_SIZE_MM)
-    print(
-        "[SYSTEM] REVERSE_FRONT =", REVERSE_FRONT,
-        "(f/b swapped and heading turned 180 deg)" if REVERSE_FRONT
-        else "(original front)"
-    )
-
-    threads = [
-        threading.Thread(target=worker, daemon=True)
-        for worker in (
-            camera_worker,
-            camera_display_worker,
-            pose_stream_worker
-        )
-    ]
-
-    for thread in threads:
-        thread.start()
-
-    try:
-        open_control_window()
-
-    finally:
-
-        navigation_cancel_event.set()
-        continuous_pose_send = False
-        stop_event.set()
-
-        try:
-            send_stop(DEFAULT_ROBOT_ID)
-        except Exception:
-            pass
-
-        for thread in threads:
-            thread.join(timeout=2)
-
-        cv.destroyAllWindows()
-
-        print("[SYSTEM] Controller closed.")
-
 
 if __name__ == "__main__":
-    main()
+    import sys
+
+    # Make dashboard.py's "import robotcontrol" reuse THIS module
+    # instead of loading a second copy with separate state.
+    sys.modules.setdefault("robotcontrol", sys.modules[__name__])
+
+    import dashboard
+    dashboard.main()
