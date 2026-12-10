@@ -46,55 +46,93 @@ def open_control_window():
         f"{win_w}x{win_h}+{(screen_w - win_w) // 2}+{max(0, (screen_h - win_h) // 3)}"
     )
 
-    status_var = tk.StringVar(value="Ready.")
-    robot_id_var = tk.StringVar(value=str(rc.DEFAULT_ROBOT_ID))
-    goto_var = tk.StringVar(value=str(rc.PRINT_GOAL_ID))
-    pallet_var = tk.StringVar(value=str(rc.PALLET_IDS[0]))
-    push_target_var = tk.StringVar(value=str(rc.PRINT_GOAL_ID))
+    status_var = tk.StringVar(value="Ready. Searching for robots...")
     duration_var = tk.StringVar(value="0.4")
     diag_var = tk.BooleanVar(value=True)
-    address_var = tk.StringVar(value=rc.ESP32_URL.replace("http://", ""))
+    view_var = tk.IntVar(value=rc.DEFAULT_ROBOT_ID)   # robot shown in detail
+    address_var = tk.StringVar(value="")
+
+    use_vars = {rid: tk.BooleanVar(value=True) for rid in rc.ROBOT_IDS}
+    target_vars = {
+        rid: tk.StringVar(value=str(rc.DEFAULT_TARGETS[rid]))
+        for rid in rc.ROBOT_IDS
+    }
+    pallet_vars = {
+        rid: tk.StringVar(value=str(rc.DEFAULT_PALLETS[rid]))
+        for rid in rc.ROBOT_IDS
+    }
+    info_vars = {rid: tk.StringVar(value="searching...") for rid in rc.ROBOT_IDS}
+    info_labels = {}
 
     robot_pose_var = tk.StringVar(value="--")
     goal_pose_var = tk.StringVar(value="--")
-    link_var = tk.StringVar(value="ESP32: unknown")
+    link_var = tk.StringVar(value="Robots: 0 connected")
     busy_var = tk.StringVar(value="IDLE")
     battery_var = tk.StringVar(value="-- V")
     battery_pct_var = tk.StringVar(value="Battery: no data")
 
-    busy = {"value": False}
+    busy = {rid: False for rid in rc.ROBOT_IDS}
+    messages = {}               # robot_id -> latest status text
 
     # --------------------------------------------------------
     # Helpers
     # --------------------------------------------------------
 
     def get_robot_id():
-        try:
-            return int(robot_id_var.get())
-        except ValueError:
-            return rc.DEFAULT_ROBOT_ID
+        return view_var.get()
 
-    def set_status(message):
-        print(f"[STATUS] {message}")
+    def set_status(message, robot_id=None):
+        print(f"[STATUS] {'' if robot_id is None else f'R{robot_id}: '}{message}")
+
+        def update():
+            if robot_id is None:
+                messages.clear()
+                status_var.set(message)
+            else:
+                messages[robot_id] = message
+                status_var.set("\n".join(
+                    f"Robot {rid}: {text}"
+                    for rid, text in sorted(messages.items())
+                ))
 
         try:
-            root.after(0, lambda: status_var.set(message))
+            root.after(0, update)
         except (tk.TclError, RuntimeError):
             pass
 
-    def run_background(function):
+    def status_for(robot_id):
+        return lambda message: set_status(message, robot_id)
 
-        if busy["value"]:
-            set_status("Another command is running. Press STOP first.")
-            return
+    def selected():
+        """Ticked robots that are connected and free."""
 
-        busy["value"] = True
+        online = rc.connected_robots()
+        ready = []
+
+        for rid in rc.ROBOT_IDS:
+            if not use_vars[rid].get():
+                continue
+
+            if rid not in online:
+                set_status("not connected, skipped.", rid)
+            elif busy[rid]:
+                set_status("busy. Press STOP first.", rid)
+            else:
+                ready.append(rid)
+
+        if not ready:
+            set_status("No ticked robot is connected and free.")
+
+        return ready
+
+    def run_background(robot_id, function):
+        busy[robot_id] = True
 
         def worker():
             try:
                 function()
             finally:
-                busy["value"] = False
+                busy[robot_id] = False
 
         threading.Thread(target=worker, daemon=True).start()
 
@@ -109,61 +147,120 @@ def open_control_window():
     # Commands (same behaviour as the old text commands)
     # --------------------------------------------------------
 
-    def cmd_goto(target_id=None):
-        if target_id is None:
-            target_id = read_int(goto_var, "Target ID")
-            if target_id is None:
+    def start_goto(assignments):
+        """assignments: {robot_id: target_id}. All start together."""
+
+        for rid in assignments:
+            rc.cancel_events[rid].clear()
+            busy[rid] = True
+            set_status(f"planning route to marker {assignments[rid]}", rid)
+
+        def planner_job():
+            try:
+                plans = rc.prepare_goto(assignments)
+            except Exception as exc:
+                for rid in assignments:
+                    busy[rid] = False
+                set_status(f"GO failed: {exc}")
                 return
 
-        robot_id = get_robot_id()
-        run_background(
-            lambda: rc.goto_marker_worker(robot_id, target_id, set_status)
-        )
+            for rid, (target, path) in plans.items():
+                if rc.cancel_events[rid].is_set():
+                    busy[rid] = False
+                    continue
 
-    def cmd_push(pallet_id=None, target_id=None):
-        if pallet_id is None:
-            pallet_id = read_int(pallet_var, "Pallet ID")
-        if target_id is None:
-            target_id = read_int(push_target_var, "Push target ID")
-        if pallet_id is None or target_id is None:
+                run_background(
+                    rid,
+                    lambda rid=rid, target=target, path=path:
+                        rc.goto_marker_worker(
+                            rid, target, path, status_for(rid)
+                        )
+                )
+
+        threading.Thread(target=planner_job, daemon=True).start()
+
+    def cmd_goto(robot_id=None, target_id=None):
+        if robot_id is not None:
+            if busy.get(robot_id, True):
+                set_status(f"Robot {robot_id} is unknown or busy.")
+            else:
+                start_goto({robot_id: target_id})
             return
 
-        robot_id = get_robot_id()
-        run_background(
-            lambda: rc.push_pallet_worker(
-                robot_id, pallet_id, target_id, set_status
+        assignments = {}
+
+        for rid in selected():
+            target = read_int(target_vars[rid], f"Target of robot {rid}")
+            if target is None:
+                return
+            assignments[rid] = target
+
+        if assignments:
+            start_goto(assignments)
+
+    def start_push(assignments):
+        """assignments: {robot_id: (pallet_id, target_id)}."""
+
+        try:
+            rc.check_push(assignments)
+        except RuntimeError as exc:
+            set_status(str(exc))
+            return
+
+        for rid, (pallet, target) in assignments.items():
+            rc.cancel_events[rid].clear()
+            run_background(
+                rid,
+                lambda rid=rid, pallet=pallet, target=target:
+                    rc.push_pallet_worker(
+                        rid, pallet, target, status_for(rid)
+                    )
             )
-        )
+
+    def cmd_push(robot_id=None, pallet_id=None, target_id=None):
+        if robot_id is not None:
+            if busy.get(robot_id, True):
+                set_status(f"Robot {robot_id} is unknown or busy.")
+            else:
+                start_push({robot_id: (pallet_id, target_id)})
+            return
+
+        assignments = {}
+
+        for rid in selected():
+            pallet = read_int(pallet_vars[rid], f"Pallet of robot {rid}")
+            target = read_int(target_vars[rid], f"Target of robot {rid}")
+            if pallet is None or target is None:
+                return
+            assignments[rid] = (pallet, target)
+
+        if assignments:
+            start_push(assignments)
+
+    def send_stops():
+        for rid in rc.connected_robots():
+            threading.Thread(
+                target=rc.send_stop, args=(rid,), daemon=True
+            ).start()
 
     def cmd_stop():
-        rc.navigation_cancel_event.set()
-        robot_id = get_robot_id()
+        """Always stops EVERY robot, ticked or not."""
 
-        # Always send stop at once, even if a command is running.
-        threading.Thread(
-            target=rc.send_stop, args=(robot_id,), daemon=True
-        ).start()
+        for rid in rc.ROBOT_IDS:
+            rc.cancel_navigation(rid)
 
-        set_status("Stop command sent.")
+        send_stops()
+        set_status("Stop sent to all robots.")
 
     def cmd_ping():
         def job():
-            ok = rc.ping_esp32()
-            set_status("ESP32 reachable." if ok else "ESP32 ping failed.")
-            try:
-                root.after(
-                    0,
-                    lambda: (
-                        link_var.set(
-                            "ESP32: connected" if ok else "ESP32: unreachable"
-                        ),
-                        link_label.config(fg=GREEN if ok else RED)
-                    )
-                )
-            except (tk.TclError, RuntimeError):
-                pass
+            results = [
+                f"{rid} {'ok' if rc.ping_esp32(rid) else 'FAILED'}"
+                for rid in rc.connected_robots()
+            ]
+            set_status("Ping: " + (", ".join(results) or "no robots connected"))
 
-        run_background(job)
+        threading.Thread(target=job, daemon=True).start()
 
     def cmd_move(direction):
         try:
@@ -172,36 +269,35 @@ def open_control_window():
             set_status("Duration must be a number.")
             return
 
-        robot_id = get_robot_id()
         direction = rc.MANUAL_DIRECTION_MAP.get(direction, direction)
 
-        def manual_move():
-            ok = rc.send_motion(
-                robot_id, direction, rc.MOVE_SPEED, int(duration * 1000)
-            )
-            set_status(
-                "Movement command acknowledged."
-                if ok else "Movement command failed."
-            )
+        for rid in selected():
+            def manual_move(rid=rid):
+                ok = rc.send_motion(
+                    rid, direction, rc.MOVE_SPEED, int(duration * 1000)
+                )
+                set_status(
+                    "movement acknowledged." if ok else "movement failed.", rid
+                )
 
-        run_background(manual_move)
+            run_background(rid, manual_move)
 
     def cmd_motor_test(left, right, name):
-        robot_id = get_robot_id()
+        for rid in selected():
+            def job(rid=rid):
+                ok = rc.send_motor_test(rid, left, right, 800)
+                set_status(
+                    f"motor test: {name} ({'ok' if ok else 'FAILED'})", rid
+                )
 
-        def job():
-            ok = rc.send_motor_test(robot_id, left, right, 800)
-            set_status(
-                f"Motor test: {name} ({'ok' if ok else 'FAILED'})"
-            )
-
-        run_background(job)
+            run_background(rid, job)
 
     def apply_address():
-        if rc.set_esp32_address(address_var.get()):
-            set_status(f"ESP32 address set to {rc.ESP32_URL}. Checking...")
+        rid = get_robot_id()
+
+        if rc.set_esp32_address(rid, address_var.get()):
+            set_status("address set. Checking...", rid)
             root.focus_set()
-            check_link()
 
     def show_battery(status):
         """Update the battery widgets from an ESP32 /status dict."""
@@ -239,45 +335,49 @@ def open_control_window():
             0, 0, width * pct / 100.0, 14, fill=color, outline=""
         )
 
-    def check_link():
-        """Read /status in the background and update link + battery."""
+    def refresh_links():
+        """Show what the background connection monitor knows."""
 
-        def job():
-            status = rc.esp32_status()
-            ok = status is not None
-
-            def update():
-                link_var.set(
-                    "ESP32: connected" if ok else "ESP32: unreachable"
-                )
-                link_label.config(fg=GREEN if ok else RED)
-                show_battery(status)
-
-            try:
-                root.after(0, update)
-            except (tk.TclError, RuntimeError):
-                pass
-
-        threading.Thread(target=job, daemon=True).start()
-
-    def link_monitor():
         if rc.stop_event.is_set():
             return
-        check_link()
-        root.after(1000, link_monitor)
+
+        with rc.status_lock:
+            urls = dict(rc.robot_urls)
+            statuses = {rid: entry[1] for rid, entry in rc.latest_status.items()}
+
+        for rid in rc.ROBOT_IDS:
+            if rid in urls:
+                text = urls[rid].replace("http://", "")
+                volts = statuses.get(rid, {}).get("battery_v", 0)
+
+                if volts >= 3.0:
+                    text += f"  {volts:.1f} V"
+
+                info_vars[rid].set(text)
+                info_labels[rid].config(fg=GREEN)
+            else:
+                info_vars[rid].set("not connected")
+                info_labels[rid].config(fg=RED)
+
+        # Fill in the address box once the viewed robot is found.
+        if not address_var.get() and root.focus_get() is not address_entry:
+            choose_view()
+
+        link_var.set(f"Robots: {len(urls)} connected")
+        link_label.config(fg=GREEN if urls else RED)
+        show_battery(statuses.get(get_robot_id()))
+
+        root.after(1000, refresh_links)
 
     def close_window():
 
-        rc.navigation_cancel_event.set()
+        for rid in rc.ROBOT_IDS:
+            rc.cancel_navigation(rid)
+
         rc.stop_event.set()
         rc.continuous_pose_send = False
 
-        try:
-            rc.send_stop(get_robot_id())
-        except Exception:
-            pass
-
-        root.destroy()
+        root.destroy()          # main() then stops every robot
 
     def submit_text(event=None):
         """Optional text console, supports the original commands."""
@@ -294,13 +394,14 @@ def open_control_window():
         try:
             if command in ("q", "quit", "exit"):
                 close_window()
-            elif command == "goto" and len(parts) == 2:
-                cmd_goto(int(parts[1]))
-            elif command == "push" and len(parts) in (2, 3):
-                cmd_push(
-                    int(parts[1]),
-                    int(parts[2]) if len(parts) == 3 else rc.PRINT_GOAL_ID
-                )
+            elif command == "goto" and len(parts) == 1:
+                cmd_goto()
+            elif command == "goto" and len(parts) == 3:
+                cmd_goto(int(parts[1]), int(parts[2]))
+            elif command == "push" and len(parts) == 1:
+                cmd_push()
+            elif command == "push" and len(parts) == 4:
+                cmd_push(int(parts[1]), int(parts[2]), int(parts[3]))
             elif command in ("stop", "x"):
                 cmd_stop()
             elif command == "ping":
@@ -311,7 +412,7 @@ def open_control_window():
                 cmd_move(command)
             else:
                 set_status(
-                    "Unknown command. Try: goto 7, push 4 7, "
+                    "Unknown command. Try: goto, goto 10 7, push 10 4 7, "
                     "f, b, l, r, x, ping, q"
                 )
         except ValueError:
@@ -456,7 +557,7 @@ def open_control_window():
     )
 
     # ---- Controls ----
-    right_outer = tk.Frame(body, bg=BG, width=340)
+    right_outer = tk.Frame(body, bg=BG, width=360)
     right_outer.pack(side=tk.LEFT, fill=tk.Y, padx=(14, 0))
     right_outer.pack_propagate(False)
 
@@ -513,15 +614,48 @@ def open_control_window():
     root.bind_all("<Button-4>", on_wheel, add="+")
     root.bind_all("<Button-5>", on_wheel, add="+")
 
-    # Robot + telemetry
-    p = panel(right, "Robot")
-    row = tk.Frame(p, bg=PANEL)
-    row.pack(fill=tk.X)
-    label(row, "Marker ID").pack(side=tk.LEFT)
-    entry(row, robot_id_var).pack(side=tk.LEFT, padx=8)
+    # All robots
+    p = panel(right, "Robots (tick the ones to control)")
+    table = tk.Frame(p, bg=PANEL)
+    table.pack(fill=tk.X)
+
+    for column, title in enumerate(("Robot", "Target", "Pallet", "View")):
+        label(table, title, fg=MUTED, font=("Segoe UI", 8)).grid(
+            row=0, column=column, sticky="w", padx=3)
+
+    def choose_view():
+        address_var.set((rc.robot_url(get_robot_id()) or "").replace("http://", ""))
+
+    for index, rid in enumerate(rc.ROBOT_IDS):
+        line = 1 + index * 2
+        tk.Checkbutton(
+            table, text=str(rid), variable=use_vars[rid], bg=PANEL, fg=FG,
+            selectcolor=BG, activebackground=PANEL, activeforeground=FG,
+            font=("Segoe UI", 11, "bold")
+        ).grid(row=line, column=0, sticky="w")
+        entry(table, target_vars[rid], 4).grid(row=line, column=1, padx=3)
+        entry(table, pallet_vars[rid], 4).grid(row=line, column=2, padx=3)
+        tk.Radiobutton(
+            table, variable=view_var, value=rid, command=choose_view,
+            bg=PANEL, selectcolor=BG, activebackground=PANEL, fg=FG
+        ).grid(row=line, column=3)
+        info_labels[rid] = tk.Label(
+            table, textvariable=info_vars[rid], bg=PANEL, fg=MUTED,
+            font=("Consolas", 9))
+        info_labels[rid].grid(row=line + 1, column=0, columnspan=4, sticky="w")
 
     row = tk.Frame(p, bg=PANEL)
     row.pack(fill=tk.X, pady=(8, 0))
+    row.columnconfigure(0, weight=1)
+    row.columnconfigure(1, weight=1)
+    button(row, "GO (all ticked)", cmd_goto, row=0, column=0)
+    button(row, "PUSH (all ticked)", cmd_push, row=0, column=1)
+    button(row, "STOP ALL", cmd_stop, color=RED, row=1, column=0, columnspan=2)
+
+    # Details of the robot chosen under "View"
+    p = panel(right, "Viewed robot")
+    row = tk.Frame(p, bg=PANEL)
+    row.pack(fill=tk.X)
     label(row, "ESP32").pack(side=tk.LEFT)
     address_entry = entry(row, address_var, 17)
     address_entry.pack(side=tk.LEFT, padx=8)
@@ -532,7 +666,7 @@ def open_control_window():
           font=("Segoe UI", 8)).pack(anchor="w", pady=(8, 0))
     tk.Label(p, textvariable=robot_pose_var, bg=PANEL, fg=GREEN,
              font=("Consolas", 10)).pack(anchor="w")
-    label(p, "Goal pose (cm, deg)", fg=MUTED,
+    label(p, "Target pose (cm, deg)", fg=MUTED,
           font=("Segoe UI", 8)).pack(anchor="w", pady=(6, 0))
     tk.Label(p, textvariable=goal_pose_var, bg=PANEL, fg=AMBER,
              font=("Consolas", 10)).pack(anchor="w")
@@ -547,7 +681,7 @@ def open_control_window():
              font=("Consolas", 10)).pack(anchor="w")
 
     # Manual drive
-    p = panel(right, "Manual drive")
+    p = panel(right, "Manual drive (all ticked)")
     pad = tk.Frame(p, bg=PANEL)
     pad.pack()
     for c in range(3):
@@ -584,29 +718,11 @@ def open_control_window():
     button(mt, "Right wheel ▼", lambda: cmd_motor_test(0, -200, "right wheel back"),
            color="#475569", row=1, column=1)
 
-    # Navigation
-    p = panel(right, "Go to marker")
-    row = tk.Frame(p, bg=PANEL)
-    row.pack(fill=tk.X)
-    label(row, "Target ID").pack(side=tk.LEFT)
-    entry(row, goto_var).pack(side=tk.LEFT, padx=8)
-    button(row, "GO", cmd_goto).pack(side=tk.RIGHT)
-
-    # Push
-    p = panel(right, "Push pallet")
-    row = tk.Frame(p, bg=PANEL)
-    row.pack(fill=tk.X)
-    label(row, "Pallet").pack(side=tk.LEFT)
-    entry(row, pallet_var, 4).pack(side=tk.LEFT, padx=(6, 10))
-    label(row, "Target").pack(side=tk.LEFT)
-    entry(row, push_target_var, 4).pack(side=tk.LEFT, padx=6)
-    button(row, "PUSH", cmd_push).pack(side=tk.RIGHT)
-
     # System
     p = panel(right, "System")
     row = tk.Frame(p, bg=PANEL)
     row.pack(fill=tk.X)
-    button(row, "Ping ESP32", cmd_ping, color="#475569").pack(
+    button(row, "Ping robots", cmd_ping, color="#475569").pack(
         side=tk.LEFT, expand=True, fill=tk.X, padx=(0, 4))
     button(row, "Quit", close_window, color="#475569").pack(
         side=tk.LEFT, expand=True, fill=tk.X, padx=(4, 0))
@@ -621,7 +737,7 @@ def open_control_window():
     )
     console_entry.pack(fill=tk.X)
     console_entry.bind("<Return>", submit_text)
-    label(p, "goto 7 | push 4 7 | f/b/l/r [s] | x | ping | q",
+    label(p, "goto [10 7] | push [10 4 7] | f/b/l/r [s] | x | q",
           fg=MUTED, font=("Consolas", 8)).pack(anchor="w", pady=(4, 0))
 
     # --------------------------------------------------------
@@ -717,7 +833,7 @@ def open_control_window():
                 if now - diag_state["t"] > 0.4:
                     diag_state["t"] = now
                     diag_state["result"] = rc.diagnose(
-                        get_robot_id(), busy["value"]
+                        get_robot_id(), busy[get_robot_id()]
                     )
 
                 level, text, findings = diag_state["result"]
@@ -739,7 +855,10 @@ def open_control_window():
     def refresh_telemetry():
 
         robot = rc.get_latest_pose(get_robot_id())
-        goal = rc.get_latest_pose(rc.PRINT_GOAL_ID)
+        try:
+            goal = rc.get_latest_pose(int(target_vars[get_robot_id()].get()))
+        except ValueError:
+            goal = None
 
         def fmt(p):
             if p is None:
@@ -749,8 +868,9 @@ def open_control_window():
         robot_pose_var.set(fmt(robot))
         goal_pose_var.set(fmt(goal))
 
-        is_busy = busy["value"]
-        busy_var.set("● BUSY" if is_busy else "● IDLE")
+        is_busy = any(busy.values())
+        count = sum(busy.values())
+        busy_var.set(f"● BUSY ({count})" if is_busy else "● IDLE")
         busy_label.config(fg=AMBER if is_busy else GREEN)
 
         root.after(TELEMETRY_REFRESH_MS, refresh_telemetry)
@@ -759,7 +879,7 @@ def open_control_window():
 
     refresh_video()
     refresh_telemetry()
-    link_monitor()
+    refresh_links()
 
     root.mainloop()
 
@@ -775,8 +895,7 @@ def main():
     print(" MULTI-ROBOT WAREHOUSE CONTROLLER")
     print("======================================")
 
-    print("[SYSTEM] Robot ID:", rc.DEFAULT_ROBOT_ID)
-    print("[SYSTEM] ESP32:", rc.ESP32_URL)
+    print("[SYSTEM] Robot IDs:", rc.ROBOT_IDS)
     print("[SYSTEM] Map:", rc.MAP_SIZE_MM)
     print(
         "[SYSTEM] rc.REVERSE_FRONT =", rc.REVERSE_FRONT,
@@ -795,19 +914,21 @@ def main():
     for thread in threads:
         thread.start()
 
+    rc.start_discovery()
+
     try:
         open_control_window()
 
     finally:
 
-        rc.navigation_cancel_event.set()
+        for rid in rc.ROBOT_IDS:
+            rc.cancel_navigation(rid)
+
         rc.continuous_pose_send = False
         rc.stop_event.set()
 
-        try:
-            rc.send_stop(rc.DEFAULT_ROBOT_ID)
-        except Exception:
-            pass
+        for rid in rc.connected_robots():
+            rc.send_stop(rid)
 
         for thread in threads:
             thread.join(timeout=2)
@@ -815,10 +936,6 @@ def main():
         cv.destroyAllWindows()
 
         print("[SYSTEM] Controller closed.")
-
-
-if __name__ == "__main__":
-    main()
 
 
 if __name__ == "__main__":

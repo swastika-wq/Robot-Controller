@@ -1,5 +1,4 @@
 import math
-import os
 import time
 import threading
 from pathlib import Path
@@ -7,7 +6,7 @@ from pathlib import Path
 import cv2 as cv
 import numpy as np
 import requests
-
+import esp32_discovery
 
 try:
     import planner
@@ -23,12 +22,14 @@ except ImportError as exc:
 # CONFIGURATION
 # ============================================================
 
-ESP32_URL = os.environ.get(
-    "ROBOT_3_URL",
-    "http://192.168.137.90"
-).rstrip("/")
+# One entry per robot. The number is BOTH the firmware ROBOT_ID and the
+# ArUco marker on top of that car. IP addresses are found automatically.
+ROBOT_IDS = (10, 11, 12)
+DEFAULT_ROBOT_ID = ROBOT_IDS[0]
 
-DEFAULT_ROBOT_ID = 10
+# Starting values for the dashboard table (editable there)
+DEFAULT_TARGETS = {10: 7, 11: 8, 12: 9}
+DEFAULT_PALLETS = {10: 4, 11: 5, 12: 6}
 
 # Goal marker whose pose is printed in the terminal
 PRINT_GOAL_ID = 7
@@ -97,7 +98,7 @@ APPROACH_SETTLE_S = 0.4     # pause so the camera sees the new position
 APPROACH_TIMEOUT_S = 45.0
 
 # Pallet pushing
-PALLET_IDS = (4, 5)             # marker IDs on the pallets
+PALLET_IDS = (4, 5, 6)          # marker IDs on the pallets
 PALLET_SIZE_CM = 5.0            # 50 mm x 50 mm
 ROBOT_HALF_LENGTH_CM = 5.0      # ASSUMED: robot marker centre to its pushing
                                 # front edge. Measure it and change this.
@@ -121,6 +122,17 @@ PUSH_LOST_TIMEOUT_S = 4.0
 PUSH_TIMEOUT_S = 180.0
 PUSH_MAX_REPOSITIONS = 3
 
+# Robots keep this far apart (marker centre to marker centre) while
+# driving automatically. A robot waits if another one is ahead of it.
+SAFE_DISTANCE_CM = 15.0
+SAFE_CONE_RAD = math.radians(70)    # "ahead" = within this angle
+
+# Connection monitoring
+STATUS_INTERVAL_S = 1.0
+STATUS_TIMEOUT_S = 2.0
+STATUS_FAILS = 4                    # missed checks before "disconnected"
+SCAN_PAUSE_S = 3.0
+
 # Camera feedback timeout
 POSE_TIMEOUT_S = 1.5
 
@@ -137,11 +149,12 @@ UNDISTORT_ALPHA = 0.5
 # ============================================================
 
 stop_event = threading.Event()
-navigation_cancel_event = threading.Event()
+cancel_events = {rid: threading.Event() for rid in ROBOT_IDS}
 
 frame_lock = threading.Lock()
 pose_lock = threading.Lock()
-request_lock = threading.Lock()
+request_locks = {rid: threading.Lock() for rid in ROBOT_IDS}
+planner_lock = threading.Lock()
 sequence_lock = threading.Lock()
 homography_lock = threading.Lock()
 
@@ -171,32 +184,149 @@ def next_sequence():
 # ============================================================
 
 command_lock = threading.Lock()
-last_command = None      # last move / motor-test command and its result
-last_stop = None         # last stop command and its result
+last_command = {}        # robot_id -> last move / motor-test command
+last_stop = {}           # robot_id -> last stop command
 
-latest_status = None     # last /status JSON from the ESP32
-latest_status_time = 0.0
-latest_status_error = ""
 status_lock = threading.Lock()
+robot_urls = {}          # robot_id -> "http://ip"   (connected robots only)
+latest_status = {}       # robot_id -> (time, /status JSON)
+latest_status_error = {} # robot_id -> text
+status_fails = {}
 
 
-def record_command(kind, **info):
+def robot_url(robot_id):
+    with status_lock:
+        return robot_urls.get(robot_id)
+
+
+def connected_robots():
+    with status_lock:
+        return sorted(robot_urls)
+
+
+def register_robot(robot_id, url, status):
+    """Called by discovery when a board answers."""
+
+    if robot_id not in ROBOT_IDS:
+        print(f"[DISCOVERY] {url} has unknown robot_id {robot_id}.")
+        return
+
+    with status_lock:
+        old = robot_urls.get(robot_id)
+
+        if old is not None and old != url and not status_fails.get(robot_id):
+            print(
+                f"[DISCOVERY WARNING] {old} and {url} both use "
+                f"robot_id {robot_id}."
+            )
+            return
+
+        robot_urls[robot_id] = url
+        latest_status[robot_id] = (time.time(), status)
+        latest_status_error[robot_id] = ""
+        status_fails[robot_id] = 0
+
+    print(f"[CONNECTED] Robot {robot_id} at {url}")
+
+
+def set_esp32_address(robot_id, text):
+    """Set one robot's address by hand."""
+
+    text = text.strip().rstrip("/")
+
+    if not text or robot_id not in ROBOT_IDS:
+        return False
+
+    if not text.startswith("http"):
+        text = "http://" + text
+
+    with status_lock:
+        robot_urls[robot_id] = text
+        latest_status.pop(robot_id, None)
+        status_fails[robot_id] = 0
+
+    return True
+
+
+def check_robot(robot_id):
+    """Read /status once and update the connection state."""
+
+    url = robot_url(robot_id)
+
+    if url is None:
+        return None
+
+    data = esp32_discovery.get_status(url, STATUS_TIMEOUT_S)
+
+    with status_lock:
+        if robot_urls.get(robot_id) != url:
+            return None
+
+        if data is not None and data["robot_id"] == robot_id:
+            latest_status[robot_id] = (time.time(), data)
+            latest_status_error[robot_id] = ""
+            status_fails[robot_id] = 0
+            return data
+
+        status_fails[robot_id] = status_fails.get(robot_id, 0) + 1
+        latest_status_error[robot_id] = (
+            "no reply" if data is None
+            else f"that address is robot {data['robot_id']}"
+        )
+
+        if data is not None or status_fails[robot_id] >= STATUS_FAILS:
+            print(f"[DISCONNECTED] Robot {robot_id} ({url})")
+            del robot_urls[robot_id]
+            latest_status.pop(robot_id, None)
+
+    return None
+
+
+def _status_worker(robot_id):
+    while not stop_event.is_set():
+        check_robot(robot_id)
+        time.sleep(STATUS_INTERVAL_S)
+
+
+def _scan_worker():
+    while not stop_event.is_set():
+
+        with status_lock:
+            known = set(robot_urls.values())
+            complete = len(robot_urls) == len(ROBOT_IDS)
+
+        if not complete:
+            esp32_discovery.discover(on_found=register_robot, skip=known)
+
+        stop_event.wait(SCAN_PAUSE_S)
+
+
+def start_discovery():
+    """Find robots in the background and keep watching them."""
+
+    threading.Thread(target=_scan_worker, daemon=True).start()
+
+    for robot_id in ROBOT_IDS:
+        threading.Thread(
+            target=_status_worker, args=(robot_id,), daemon=True
+        ).start()
+
+
+def record_command(robot_id, kind, **info):
     """Remember what was sent and what came back (shown by the decoder)."""
-
-    global last_command, last_stop
 
     info["kind"] = kind
     info["t"] = time.time()
 
     with command_lock:
-        if kind == "stop":
-            last_stop = info
-        else:
-            last_command = info
+        (last_stop if kind == "stop" else last_command)[robot_id] = info
 
 
 def _post_command(payload, kind, label, speed, duration_ms):
     """POST one command to the ESP32 and record the outcome."""
+
+    robot_id = int(payload["id"])
+    url = robot_url(robot_id)
 
     seq = int(payload["seq"])
     expected_ack = f"ACK:{seq}"
@@ -204,15 +334,21 @@ def _post_command(payload, kind, label, speed, duration_ms):
 
     info = {
         "label": label, "seq": seq, "speed": speed,
-        "dur_ms": duration_ms, "robot_id": payload.get("id"),
+        "dur_ms": duration_ms,
         "ok": False, "http": None, "body": "", "error": "",
         "latency_ms": None
     }
 
+    if url is None:
+        info["error"] = "not connected"
+        record_command(robot_id, kind, **info)
+        print(f"[ESP32 ERROR] Robot {robot_id} is not connected.")
+        return False
+
     try:
-        with request_lock:
+        with request_locks[robot_id]:
             response = requests.post(
-                ESP32_URL + "/",
+                url + "/",
                 data=payload,
                 headers={"Connection": "close"},
                 timeout=ACK_TIMEOUT
@@ -226,12 +362,12 @@ def _post_command(payload, kind, label, speed, duration_ms):
 
         if response.status_code == 200 and body == expected_ack:
             info["ok"] = True
-            record_command(kind, **info)
-            print(f"[ACK OK] {label} -> {body}")
+            record_command(robot_id, kind, **info)
+            print(f"[ACK OK] robot {robot_id} {label} -> {body}")
             time.sleep(MIN_COMMAND_GAP_S)
             return True
 
-        record_command(kind, **info)
+        record_command(robot_id, kind, **info)
         print(
             f"[ACK ERROR] HTTP {response.status_code}, "
             f"received '{body}', expected '{expected_ack}'"
@@ -244,8 +380,8 @@ def _post_command(payload, kind, label, speed, duration_ms):
                 exc, (requests.ConnectTimeout, requests.ReadTimeout)
             ) else type(exc).__name__
         )
-        record_command(kind, **info)
-        print(f"[ESP32 ERROR] {exc}")
+        record_command(robot_id, kind, **info)
+        print(f"[ESP32 ERROR] robot {robot_id}: {exc}")
         return False
 
 
@@ -304,100 +440,43 @@ def send_stop(robot_id):
     return send_motion(robot_id, "stop", 0, 0)
 
 
-def send_pose_to_esp32(pose):
+def send_pose_to_esp32(robot_id, pose):
     """
-    Send the detected robot pose to the ESP32 /pose endpoint.
+    Send the detected robot pose to that robot's /pose endpoint.
     """
+
+    url = robot_url(robot_id)
+
+    if url is None:
+        return False
 
     seq = next_sequence()
 
-    expected_ack = f"ACK:POSE:{seq}"
-
     try:
-        with request_lock:
+        with request_locks[robot_id]:
             response = requests.post(
-                ESP32_URL + "/pose",
+                url + "/pose",
                 params={"seq": str(seq)},
                 json=pose,
                 headers={"Connection": "close"},
                 timeout=ACK_TIMEOUT
             )
 
-        body = response.text.strip()
-
-        if response.status_code == 200 and body == expected_ack:
-            print(f"[POSE ACK] {body}")
-            return True
-
-        print(f"[POSE WARNING] Expected {expected_ack}, got {body}")
-        return False
+        return response.text.strip() == f"ACK:POSE:{seq}"
 
     except requests.RequestException as exc:
-        print(f"[POSE ERROR] {exc}")
+        print(f"[POSE ERROR] robot {robot_id}: {exc}")
         return False
 
 
-def set_esp32_address(text):
-    """Change the ESP32 address at runtime (IP or name, e.g. parrot-robot3.local)."""
+def ping_esp32(robot_id):
+    url = robot_url(robot_id)
 
-    global ESP32_URL
-
-    text = text.strip().rstrip("/")
-
-    if not text:
+    if url is None:
         return False
 
-    if not text.startswith("http"):
-        text = "http://" + text
-
-    ESP32_URL = text
-    print("[SYSTEM] ESP32 address set to", ESP32_URL)
-    return True
-
-
-def esp32_status():
-    """
-    Quiet check used by the dashboard. Returns the firmware's /status
-    JSON as a dict, or None when the ESP32 cannot be reached. The result
-    is also stored for the on-video decoder.
-    """
-
-    global latest_status, latest_status_time, latest_status_error
-
     try:
-        response = requests.get(ESP32_URL + "/status", timeout=1.0)
-
-        if response.status_code != 200:
-            raise ValueError(f"HTTP {response.status_code}")
-
-        data = response.json()
-
-        with status_lock:
-            latest_status = data
-            latest_status_time = time.time()
-            latest_status_error = ""
-
-        return data
-
-    except (requests.RequestException, ValueError) as exc:
-        with status_lock:
-            latest_status_error = (
-                "timeout" if isinstance(
-                    exc, (requests.ConnectTimeout, requests.ReadTimeout)
-                ) else type(exc).__name__ + ": " + str(exc)[:60]
-            )
-
-        return None
-
-
-def ping_esp32():
-    try:
-        response = requests.get(
-            ESP32_URL + "/",
-            timeout=ACK_TIMEOUT
-        )
-
-        print("[PING]", response.text)
+        response = requests.get(url + "/", timeout=ACK_TIMEOUT)
         return response.status_code == 200
 
     except requests.RequestException as exc:
@@ -568,7 +647,7 @@ def detect_markers(frame):
         theta_deg = math.degrees(math.atan2(dy, dx))
 
         # Only the robot's heading flips; other markers keep theirs.
-        if REVERSE_FRONT and marker_id == DEFAULT_ROBOT_ID:
+        if REVERSE_FRONT and marker_id in ROBOT_IDS:
             theta_deg = (theta_deg + 180.0 + 180.0) % 360.0 - 180.0
 
         pose = {
@@ -689,21 +768,25 @@ def controller_get_navigation_data(robot_marker_id=10, goal_marker_id=7):
 # ============================================================
 
 def pose_stream_worker():
+    sending = {}
+
     while not stop_event.is_set():
 
         if continuous_pose_send:
+            for robot_id in connected_robots():
+                pose = get_latest_pose(robot_id)
+                thread = sending.get(robot_id)
 
-            pose = get_latest_pose(DEFAULT_ROBOT_ID)
+                # A slow robot must not delay the others.
+                if pose is None or (thread and thread.is_alive()):
+                    continue
 
-            if pose is not None:
-                send_pose_to_esp32(pose)
-
-            robot_pose, goal_pose = controller_get_navigation_data(
-                DEFAULT_ROBOT_ID,
-                PRINT_GOAL_ID
-            )
-
-            print(f"Robot pose: {robot_pose}\nGoal pose: {goal_pose}")
+                sending[robot_id] = threading.Thread(
+                    target=send_pose_to_esp32,
+                    args=(robot_id, pose),
+                    daemon=True
+                )
+                sending[robot_id].start()
 
         time.sleep(POSE_STREAM_INTERVAL_S)
 
@@ -722,7 +805,7 @@ def annotate_frame(frame, markers):
         x = int(info["cx"])
         y = int(info["cy"])
 
-        color = (0, 255, 0) if marker_id == DEFAULT_ROBOT_ID else (255, 200, 0)
+        color = (0, 255, 0) if marker_id in ROBOT_IDS else (255, 200, 0)
 
         cv.circle(frame, (x, y), 14, color, 2)
 
@@ -762,20 +845,23 @@ def diagnose(dash_robot_id, busy):
         findings.append((level, text))
 
     with status_lock:
-        st = None if latest_status is None else dict(latest_status)
-        st_age = now - latest_status_time if latest_status else None
-        st_err = latest_status_error
+        url = robot_urls.get(dash_robot_id)
+        entry = latest_status.get(dash_robot_id)
+        st_err = latest_status_error.get(dash_robot_id, "")
+
+    status_time, st = entry if entry else (0.0, None)
 
     with command_lock:
-        cmd = None if last_command is None else dict(last_command)
-        stop = None if last_stop is None else dict(last_stop)
+        cmd = last_command.get(dash_robot_id)
+        stop = last_stop.get(dash_robot_id)
 
-    link_up = st is not None and st_age is not None and st_age < 4.0
+    link_up = st is not None and now - status_time < 6.0
 
     # ---- 1. Network link -------------------------------------------
     if not link_up:
         why = st_err or "no reply"
-        add("err", f"ESP32 NOT REACHABLE at {ESP32_URL} ({why}).")
+        where = url or "no address yet"
+        add("err", f"Robot {dash_robot_id} NOT REACHABLE: {where} ({why}).")
         add("info", "Fix: same Wi-Fi/hotspot as the PC? new IP (see serial "
                     "monitor)? car powered? Windows firewall?")
     else:
@@ -838,7 +924,7 @@ def diagnose(dash_robot_id, busy):
         ls = st.get("last_sequence", -1)
 
         if ls < cmd["seq"] and now - cmd["t"] > 1.2 \
-                and latest_status_time > cmd["t"] + 0.5:
+                and status_time > cmd["t"] + 0.5:
             add("err", f"Firmware never accepted seq {cmd['seq']} "
                        f"(its last accepted is {ls}): command was ignored.")
 
@@ -1014,13 +1100,89 @@ def wrap_angle(angle):
     return angle
 
 
-def navigation_cancelled():
-    return stop_event.is_set() or navigation_cancel_event.is_set()
+def navigation_cancelled(robot_id):
+    return stop_event.is_set() or cancel_events[robot_id].is_set()
+
+
+def cancel_navigation(robot_id):
+    cancel_events[robot_id].set()
+
+
+def robot_ahead(robot_id, backwards=False):
+    """ID of a robot that is close and in the direction of travel."""
+
+    me = get_latest_pose(robot_id)
+
+    if me is None:
+        return None
+
+    heading = math.radians(me["theta"]) + (math.pi if backwards else 0.0)
+
+    for other_id in ROBOT_IDS:
+        other = None if other_id == robot_id else get_latest_pose(other_id)
+
+        if other is None:
+            continue
+
+        dx, dy = other["x"] - me["x"], other["y"] - me["y"]
+
+        if (
+            math.hypot(dx, dy) < SAFE_DISTANCE_CM
+            and abs(wrap_angle(math.atan2(dy, dx) - heading)) < SAFE_CONE_RAD
+        ):
+            return other_id
+
+    return None
+
+
+def guarded_motion(robot_id, direction, speed, duration_ms, set_status):
+    """
+    send_motion for automatic driving. Returns True (sent), False
+    (communication failed) or None (waiting for another robot).
+    """
+
+    if direction in ("f", "b"):
+        other = robot_ahead(robot_id, direction == "b")
+
+        if other is not None:
+            send_stop(robot_id)
+            set_status(f"Waiting: robot {other} is in the way.")
+            time.sleep(0.3)
+            return None
+
+    return send_motion(robot_id, direction, speed, duration_ms)
 
 
 # ============================================================
 # C++ A* PATH PLANNING
 # ============================================================
+
+def run_planner(starts, goals):
+    """Plan for one or more robots at once. Returns one path per robot."""
+
+    with planner_lock:
+        planner.Planner_Init(len(starts))
+
+        result = planner.Planner_GeneratePaths(
+            [float(MAP_SIZE_MM[0]), float(MAP_SIZE_MM[1])],
+            starts,
+            goals
+        )
+
+        if result != 0:
+            raise RuntimeError(
+                f"C++ path planning failed. Return code: {result}"
+            )
+
+        paths = planner.Planner_GetPaths()
+
+    if not paths or len(paths) < len(starts) or not all(
+        paths[:len(starts)]
+    ):
+        raise RuntimeError("C++ planner returned an empty path.")
+
+    return paths
+
 
 def generate_cpp_path(robot_id, robot_pose, target_id, target_pose):
     """
@@ -1051,26 +1213,7 @@ def generate_cpp_path(robot_id, robot_pose, target_id, target_pose):
                     f"outside the map (0 to {MAP_SIZE_MM[axis]} mm)."
                 )
 
-    # Initialize the planner for one robot.
-    planner.Planner_Init(1)
-
-    result = planner.Planner_GeneratePaths(
-        [float(MAP_SIZE_MM[0]), float(MAP_SIZE_MM[1])],
-        [start],
-        [goal]
-    )
-
-    if result != 0:
-        raise RuntimeError(
-            f"C++ path planning failed. Return code: {result}"
-        )
-
-    paths = planner.Planner_GetPaths()
-
-    if not paths or not paths[0]:
-        raise RuntimeError("C++ planner returned an empty path.")
-
-    path = paths[0]
+    path = run_planner([start], [goal])[0]
 
     print("\n========== C++ A* PATH ==========")
 
@@ -1131,7 +1274,7 @@ def follow_cpp_path(robot_id, path, goal_x, goal_y, set_status):
 
             while True:
 
-                if navigation_cancelled():
+                if navigation_cancelled(robot_id):
                     set_status("Navigation cancelled.")
                     return False
 
@@ -1193,15 +1336,17 @@ def follow_cpp_path(robot_id, path, goal_x, goal_y, set_status):
                     direction = (
                         TURN_POSITIVE if angle_error > 0 else TURN_NEGATIVE
                     )
-                    ok = send_motion(
-                        robot_id, direction, TURN_SPEED, TURN_BURST_MS
+                    ok = guarded_motion(
+                        robot_id, direction, TURN_SPEED, TURN_BURST_MS,
+                        set_status
                     )
                 else:
-                    ok = send_motion(
-                        robot_id, "f", MOVE_SPEED, FORWARD_BURST_MS
+                    ok = guarded_motion(
+                        robot_id, "f", MOVE_SPEED, FORWARD_BURST_MS,
+                        set_status
                     )
 
-                if not ok:
+                if ok is False:
                     set_status("ESP32 communication failed. Robot stopped.")
                     return False
 
@@ -1232,7 +1377,7 @@ def final_approach(robot_id, goal_x, goal_y, set_status):
     try:
         while time.monotonic() < deadline:
 
-            if navigation_cancelled():
+            if navigation_cancelled(robot_id):
                 set_status("Navigation cancelled.")
                 return False
 
@@ -1266,9 +1411,9 @@ def final_approach(robot_id, goal_x, goal_y, set_status):
             if abs(error) > ANGLE_TOLERANCE_RAD:
                 move = TURN_POSITIVE if error > 0 else TURN_NEGATIVE
 
-            if not send_motion(
-                robot_id, move, APPROACH_SPEED, APPROACH_PULSE_MS
-            ):
+            if guarded_motion(
+                robot_id, move, APPROACH_SPEED, APPROACH_PULSE_MS, set_status
+            ) is False:
                 set_status("ESP32 communication failed. Robot stopped.")
                 return False
 
@@ -1384,7 +1529,7 @@ def drive_to_point(robot_id, x_cm, y_cm, tolerance_cm, set_status):
 
     while True:
 
-        if navigation_cancelled():
+        if navigation_cancelled(robot_id):
             set_status("Navigation cancelled.")
             return False
 
@@ -1414,11 +1559,15 @@ def drive_to_point(robot_id, x_cm, y_cm, tolerance_cm, set_status):
 
         if abs(error) > ANGLE_TOLERANCE_RAD:
             direction = TURN_POSITIVE if error > 0 else TURN_NEGATIVE
-            ok = send_motion(robot_id, direction, TURN_SPEED, TURN_BURST_MS)
+            ok = guarded_motion(
+                robot_id, direction, TURN_SPEED, TURN_BURST_MS, set_status
+            )
         else:
-            ok = send_motion(robot_id, "f", MOVE_SPEED, FORWARD_BURST_MS)
+            ok = guarded_motion(
+                robot_id, "f", MOVE_SPEED, FORWARD_BURST_MS, set_status
+            )
 
-        if not ok:
+        if ok is False:
             set_status("ESP32 communication failed. Robot stopped.")
             return False
 
@@ -1446,7 +1595,7 @@ def push_pallet(robot_id, pallet_id, waypoints, goal_x, goal_y, set_status):
     try:
         while time.monotonic() < deadline:
 
-            if navigation_cancelled():
+            if navigation_cancelled(robot_id):
                 return "cancelled", distance
 
             robot = get_latest_pose(robot_id)
@@ -1528,9 +1677,13 @@ def push_pallet(robot_id, pallet_id, waypoints, goal_x, goal_y, set_status):
                     robot_id, direction, TURN_SPEED, PUSH_TURN_PULSE_MS
                 )
             else:
-                ok = send_motion(
-                    robot_id, "f", PUSH_SPEED, PUSH_PULSE_MS
+                ok = guarded_motion(
+                    robot_id, "f", PUSH_SPEED, PUSH_PULSE_MS, set_status
                 )
+
+                # Waiting for another robot is not a stall.
+                if ok is None:
+                    continue
 
                 # Progress is only judged on forward pushes.
                 if best is None or distance < best - 0.05:
@@ -1542,7 +1695,7 @@ def push_pallet(robot_id, pallet_id, waypoints, goal_x, goal_y, set_status):
                 if no_progress >= PUSH_STALL_PULSES:
                     return "stalled", distance
 
-            if not ok:
+            if ok is False:
                 set_status("ESP32 communication failed. Robot stopped.")
                 return "lost", distance
 
@@ -1599,7 +1752,7 @@ def approach_pallet(robot_id, pallet_id, set_status):
     try:
         while True:
 
-            if navigation_cancelled():
+            if navigation_cancelled(robot_id):
                 set_status("Navigation cancelled.")
                 return False
 
@@ -1635,19 +1788,19 @@ def approach_pallet(robot_id, pallet_id, set_status):
 
             if abs(error) > ANGLE_TOLERANCE_RAD:
                 direction = TURN_POSITIVE if error > 0 else TURN_NEGATIVE
-                ok = send_motion(
-                    robot_id, direction, TURN_SPEED, TURN_BURST_MS
+                ok = guarded_motion(
+                    robot_id, direction, TURN_SPEED, TURN_BURST_MS, set_status
                 )
             elif near:
-                ok = send_motion(
-                    robot_id, "f", PUSH_SPEED, PUSH_PULSE_MS
+                ok = guarded_motion(
+                    robot_id, "f", PUSH_SPEED, PUSH_PULSE_MS, set_status
                 )
             else:
-                ok = send_motion(
-                    robot_id, "f", MOVE_SPEED, FORWARD_BURST_MS
+                ok = guarded_motion(
+                    robot_id, "f", MOVE_SPEED, FORWARD_BURST_MS, set_status
                 )
 
-            if not ok:
+            if ok is False:
                 set_status("ESP32 communication failed. Robot stopped.")
                 return False
 
@@ -1671,8 +1824,6 @@ def push_pallet_worker(robot_id, pallet_id, target_id, set_status):
     if len({robot_id, pallet_id, target_id}) != 3:
         set_status("Robot, pallet and target IDs must all be different.")
         return
-
-    navigation_cancel_event.clear()
 
     try:
         robot = get_latest_pose(robot_id)
@@ -1789,50 +1940,12 @@ def push_pallet_worker(robot_id, pallet_id, target_id, set_status):
 # GOTO COMMAND WORKER
 # ============================================================
 
-def goto_marker_worker(robot_id, target_id, set_status):
+def goto_marker_worker(robot_id, target_pose, path, set_status):
     """
-    Plan an A* path to a target marker, follow it, then
-    creep to within 5 mm of the marker.
+    Follow a planned path to the target, then creep to within 5 mm.
     """
-
-    if robot_id == target_id:
-        set_status("Robot ID and target ID cannot be the same.")
-        return
-
-    navigation_cancel_event.clear()
 
     try:
-        set_status(
-            f"Planning route: robot {robot_id} -> marker {target_id}"
-        )
-
-        print("\n========== GOTO COMMAND ==========")
-        print(f"Robot ID: {robot_id}")
-        print(f"Selected target ID: {target_id}")
-
-        # Read both poses once. The goal is saved here because the
-        # robot may cover the goal marker when it arrives.
-        robot_pose = get_latest_pose(robot_id)
-        target_pose = get_latest_pose(target_id)
-
-        if robot_pose is None:
-            raise RuntimeError(
-                f"Robot marker {robot_id} is not visible or is stale."
-            )
-
-        if target_pose is None:
-            raise RuntimeError(
-                f"Target marker {target_id} is not visible or is stale."
-            )
-
-        path = generate_cpp_path(
-            robot_id, robot_pose, target_id, target_pose
-        )
-
-        if navigation_cancelled():
-            set_status("Navigation cancelled.")
-            return
-
         arrived = follow_cpp_path(
             robot_id,
             path,
@@ -1855,6 +1968,87 @@ def goto_marker_worker(robot_id, target_id, set_status):
 
     finally:
         send_stop(robot_id)
+
+
+def prepare_goto(assignments):
+    """
+    Check the targets and plan every route together.
+
+    assignments: {robot_id: target_marker_id}
+    Returns {robot_id: (target_pose, path)}. Raises RuntimeError.
+    """
+
+    robots, targets = {}, {}
+
+    for robot_id, target_id in assignments.items():
+        if target_id in ROBOT_IDS:
+            raise RuntimeError("A robot cannot be used as a target.")
+
+        # Read once: the robot may cover the marker when it arrives.
+        robots[robot_id] = get_latest_pose(robot_id)
+        targets[robot_id] = get_latest_pose(target_id)
+
+        if robots[robot_id] is None:
+            raise RuntimeError(f"Robot marker {robot_id} is not visible.")
+
+        if targets[robot_id] is None:
+            raise RuntimeError(f"Target marker {target_id} is not visible.")
+
+    ids = list(assignments)
+
+    for index, first in enumerate(ids):
+        for second in ids[index + 1:]:
+            gap = math.hypot(
+                targets[first]["x"] - targets[second]["x"],
+                targets[first]["y"] - targets[second]["y"]
+            )
+
+            if gap < SAFE_DISTANCE_CM:
+                raise RuntimeError(
+                    f"Targets of robots {first} and {second} are only "
+                    f"{gap:.0f} cm apart (need {SAFE_DISTANCE_CM:.0f} cm)."
+                )
+
+    starts = [pose_for_planner(robots[rid]) for rid in ids]
+    goals = [pose_for_planner(targets[rid]) for rid in ids]
+
+    # Robots that are not moving are given to the planner too.
+    for other_id in ROBOT_IDS:
+        pose = None if other_id in assignments else get_latest_pose(other_id)
+
+        if pose is not None:
+            starts.append(pose_for_planner(pose))
+            goals.append(pose_for_planner(pose))
+
+    try:
+        paths = run_planner(starts, goals)[:len(ids)]
+
+    except Exception as exc:
+        print("[PLANNER] Joint planning failed, planning one by one:", exc)
+        paths = [
+            run_planner([start], [goal])[0]
+            for start, goal in zip(starts[:len(ids)], goals)
+        ]
+
+    return {
+        rid: (targets[rid], path) for rid, path in zip(ids, paths)
+    }
+
+
+def check_push(assignments):
+    """
+    assignments: {robot_id: (pallet_id, target_id)}
+    Two robots may not share a pallet or a target.
+    """
+
+    pallets = [pallet for pallet, _ in assignments.values()]
+    targets = [target for _, target in assignments.values()]
+
+    if len(set(pallets)) != len(pallets):
+        raise RuntimeError("Each robot needs a different pallet.")
+
+    if len(set(targets)) != len(targets):
+        raise RuntimeError("Each robot needs a different target.")
 
 
 # ============================================================
