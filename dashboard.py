@@ -205,7 +205,7 @@ def open_control_window():
             rc.check_push(assignments)
         except RuntimeError as exc:
             set_status(str(exc))
-            return
+            return False
 
         for rid, (pallet, target) in assignments.items():
             rc.cancel_events[rid].clear()
@@ -217,6 +217,8 @@ def open_control_window():
                     )
             )
 
+        return True
+
     def cmd_push(robot_id=None, pallet_id=None, target_id=None):
         if robot_id is not None:
             if busy.get(robot_id, True):
@@ -225,17 +227,34 @@ def open_control_window():
                 start_push({robot_id: (pallet_id, target_id)})
             return
 
-        assignments = {}
+        pushes, gotos = {}, {}
 
         for rid in selected():
-            pallet = read_int(pallet_vars[rid], f"Pallet of robot {rid}")
             target = read_int(target_vars[rid], f"Target of robot {rid}")
-            if pallet is None or target is None:
+            if target is None:
                 return
-            assignments[rid] = (pallet, target)
 
-        if assignments:
-            start_push(assignments)
+            # The pallet is optional: an empty box means "just drive there".
+            if not pallet_vars[rid].get().strip():
+                gotos[rid] = target
+                continue
+
+            pallet = read_int(pallet_vars[rid], f"Pallet of robot {rid}")
+            if pallet is None:
+                return
+            pushes[rid] = (pallet, target)
+
+        targets = list(gotos.values()) + [t for _, t in pushes.values()]
+
+        if len(set(targets)) != len(targets):
+            set_status("Each robot needs a different target.")
+            return
+
+        if pushes and not start_push(pushes):
+            return
+
+        if gotos:
+            start_goto(gotos)
 
     def send_stops():
         for rid in rc.connected_robots():
@@ -400,6 +419,8 @@ def open_control_window():
                 cmd_goto(int(parts[1]), int(parts[2]))
             elif command == "push" and len(parts) == 1:
                 cmd_push()
+            elif command == "push" and len(parts) == 3:
+                cmd_goto(int(parts[1]), int(parts[2]))      # no pallet
             elif command == "push" and len(parts) == 4:
                 cmd_push(int(parts[1]), int(parts[2]), int(parts[3]))
             elif command in ("stop", "x"):
@@ -619,7 +640,7 @@ def open_control_window():
     table = tk.Frame(p, bg=PANEL)
     table.pack(fill=tk.X)
 
-    for column, title in enumerate(("Robot", "Target", "Pallet", "View")):
+    for column, title in enumerate(("Robot", "Target", "Pallet (opt)", "View")):
         label(table, title, fg=MUTED, font=("Segoe UI", 8)).grid(
             row=0, column=column, sticky="w", padx=3)
 
@@ -737,7 +758,7 @@ def open_control_window():
     )
     console_entry.pack(fill=tk.X)
     console_entry.bind("<Return>", submit_text)
-    label(p, "goto [10 7] | push [10 4 7] | f/b/l/r [s] | x | q",
+    label(p, "goto [10 7] | push [10 [4] 7] | f/b/l/r [s] | x | q",
           fg=MUTED, font=("Consolas", 8)).pack(anchor="w", pady=(4, 0))
 
     # --------------------------------------------------------
