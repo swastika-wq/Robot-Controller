@@ -23,12 +23,15 @@ def _read_int_list(env_name, default):
         return list(default)
     return [int(value.strip()) for value in raw.split(",") if value.strip()]
 CORNER_FIDUCIALS = _read_int_list("ROBOT_CORNER_FIDUCIALS", [0, 1, 2, 3])
-PALLET_FIDUCIALS = _read_int_list("ROBOT_PALLET_FIDUCIALS", [4, 5])
-ROBOT_FIDUCIALS = _read_int_list("ROBOT_FIDUCIALS", [10, 11])
-GOAL_FIDUCIALS = _read_int_list("ROBOT_GOAL_FIDUCIALS", [7])
+# These defaults must match constants.hh (OBJECT_IDS, ROBOT_IDS, GOAL_IDS).
+PALLET_FIDUCIALS = _read_int_list("ROBOT_PALLET_FIDUCIALS", [4, 5, 6])
+ROBOT_FIDUCIALS = _read_int_list("ROBOT_FIDUCIALS", [10, 11, 12])
+GOAL_FIDUCIALS = _read_int_list("ROBOT_GOAL_FIDUCIALS", [7, 8, 9])
 
 # Index-aligned with ROBOT_FIDUCIALS: marker ID -> firmware hardware number.
-ROBOT_HARDWARE_NUMBERS = _read_int_list("ROBOT_HARDWARE_NUMBERS", [3, 4])
+# One entry per robot above (robot 12 -> hardware number 5 is an assumption:
+# change it to the number printed on that car).
+ROBOT_HARDWARE_NUMBERS = _read_int_list("ROBOT_HARDWARE_NUMBERS", [3, 4, 5])
 
 WEBCAM_ID = int(os.environ.get("ROBOT_CAMERA_INDEX", "0")) # Override per Windows camera device
 
@@ -177,5 +180,3 @@ CONTROLS_PICKUP_ROBOT_PID_KDtheta = 0.22
 
 CONTROLS_STATE_DRIVING_TO_PALLET = 0
 CONTROLS_STATE_DRIVING_TO_GOAL = 1
-
-

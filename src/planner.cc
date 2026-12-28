@@ -1,4 +1,3 @@
-
 #include "planner.hh"
 
 #include <iostream>
@@ -8,115 +7,137 @@
 Planner::Planner(int num_robots)
     : num_robots(num_robots)
 {
-    if (num_robots <= 0) {
+    if (num_robots <= 0)
+    {
         throw std::invalid_argument(
-            "Number of robots must be positive."
-        );
+            "Number of robots must be positive.");
     }
 
     motion_planners.reserve(num_robots);
 
-    for (int i = 0; i < num_robots; ++i) {
+    for (int i = 0; i < num_robots; ++i)
+    {
         motion_planners.emplace_back(i);
     }
 
     paths.resize(num_robots);
+    stop_short.assign(num_robots, true);
 }
 
 void Planner::set_map(
-    const std::vector<std::vector<int>>& map)
+    const std::vector<std::vector<int>> &map)
 {
-    if (map.empty() || map[0].empty()) {
+    if (map.empty() || map[0].empty())
+    {
         throw std::invalid_argument(
-            "Map cannot be empty."
-        );
+            "Map cannot be empty.");
     }
 
     this->map = map;
 
-    for (auto& motion_planner : motion_planners) {
+    for (auto &motion_planner : motion_planners)
+    {
         motion_planner.set_map(map);
     }
 }
 
 void Planner::set_robot_poses(
-    const std::vector<std::vector<double>>& robot_poses)
+    const std::vector<std::vector<double>> &robot_poses)
 {
-    if (robot_poses.size() != static_cast<size_t>(num_robots)) {
+    if (robot_poses.size() != static_cast<size_t>(num_robots))
+    {
         throw std::invalid_argument(
-            "Robot pose count does not match."
-        );
+            "Robot pose count does not match.");
     }
 
     this->robot_poses.clear();
 
-    for (const auto& pose : robot_poses) {
+    for (const auto &pose : robot_poses)
+    {
 
-        if (pose.size() != 3) {
+        if (pose.size() != 3)
+        {
             throw std::invalid_argument(
-                "Each robot pose must be [x_cm,y_cm,theta]."
-            );
+                "Each robot pose must be [x_cm,y_cm,theta].");
         }
 
-        for (double value : pose) {
-            if (!std::isfinite(value)) {
+        for (double value : pose)
+        {
+            if (!std::isfinite(value))
+            {
                 throw std::invalid_argument(
-                    "Robot pose contains an invalid value."
-                );
+                    "Robot pose contains an invalid value.");
             }
         }
 
         // Coordinates are ALREADY in centimetres.
         // main.cc performs the mm-to-cm conversion.
-        this->robot_poses.push_back({
-            pose[0],
-            pose[1],
-            pose[2]
-        });
+        this->robot_poses.push_back({pose[0],
+                                     pose[1],
+                                     pose[2]});
     }
 }
 
 void Planner::set_goal_poses(
-    const std::vector<std::vector<double>>& goal_poses)
+    const std::vector<std::vector<double>> &goal_poses)
 {
-    if (goal_poses.size() != static_cast<size_t>(num_robots)) {
+    if (goal_poses.size() != static_cast<size_t>(num_robots))
+    {
         throw std::invalid_argument(
-            "Goal pose count does not match."
-        );
+            "Goal pose count does not match.");
     }
 
     this->goal_poses.clear();
 
-    for (const auto& pose : goal_poses) {
+    for (const auto &pose : goal_poses)
+    {
 
-        if (pose.size() != 3) {
+        if (pose.size() != 3)
+        {
             throw std::invalid_argument(
-                "Each goal pose must be [x_cm,y_cm,theta]."
-            );
+                "Each goal pose must be [x_cm,y_cm,theta].");
         }
 
-        for (double value : pose) {
-            if (!std::isfinite(value)) {
+        for (double value : pose)
+        {
+            if (!std::isfinite(value))
+            {
                 throw std::invalid_argument(
-                    "Goal pose contains an invalid value."
-                );
+                    "Goal pose contains an invalid value.");
             }
         }
 
         // Coordinates are ALREADY in centimetres.
-        this->goal_poses.push_back({
-            pose[0],
-            pose[1],
-            pose[2]
-        });
+        this->goal_poses.push_back({pose[0],
+                                    pose[1],
+                                    pose[2]});
     }
+}
+
+void Planner::set_stop_short(
+    const std::vector<bool> &stop_short)
+{
+    if (stop_short.empty())
+    {
+        this->stop_short.assign(num_robots, true);
+        return;
+    }
+
+    if (stop_short.size() != static_cast<size_t>(num_robots))
+    {
+        throw std::invalid_argument(
+            "stop_short must be empty or contain one flag per robot.");
+    }
+
+    this->stop_short = stop_short;
 }
 
 int Planner::plan()
 {
     if (map.empty() ||
         robot_poses.size() != static_cast<size_t>(num_robots) ||
-        goal_poses.size() != static_cast<size_t>(num_robots)) {
+        goal_poses.size() != static_cast<size_t>(num_robots))
+    {
 
         std::cerr
             << "Planner inputs are incomplete."
@@ -129,7 +150,8 @@ int Planner::plan()
 
     std::cout << "\n========== ROBOT PATH PLANNING ==========\n";
 
-    for (int i = 0; i < num_robots; ++i) {
+    for (int i = 0; i < num_robots; ++i)
+    {
 
         std::cout << "\nPlanning for robot " << i << std::endl;
 
@@ -150,12 +172,13 @@ int Planner::plan()
         motion_planners[i].set_map(map);
 
         motion_planners[i].set_start(
-            robot_poses[i]
-        );
+            robot_poses[i]);
 
         motion_planners[i].set_goal(
-            goal_poses[i]
-        );
+            goal_poses[i]);
+
+        motion_planners[i].set_stop_short(
+            stop_short[i]);
 
         // Previously generated robot paths are provided
         // for collision checking.
@@ -163,7 +186,8 @@ int Planner::plan()
 
         int result = motion_planners[i].plan();
 
-        if (result != 0) {
+        if (result != 0)
+        {
             std::cerr
                 << "Planning failed for robot "
                 << i
@@ -176,7 +200,8 @@ int Planner::plan()
 
         paths[i] = motion_planners[i].get_path();
 
-        if (paths[i].empty()) {
+        if (paths[i].empty())
+        {
             std::cerr
                 << "Generated path is empty for robot "
                 << i
@@ -203,10 +228,13 @@ Planner::get_paths() const
     // Python receives millimetres.
     auto output = paths;
 
-    for (auto& robot_path : output) {
-        for (auto& point : robot_path) {
+    for (auto &robot_path : output)
+    {
+        for (auto &point : robot_path)
+        {
 
-            if (point.size() >= 2) {
+            if (point.size() >= 2)
+            {
                 point[0] *= 10.0;
                 point[1] *= 10.0;
             }
@@ -218,16 +246,19 @@ Planner::get_paths() const
 
 void Planner::print_paths() const
 {
-    for (size_t robot = 0; robot < paths.size(); ++robot) {
+    for (size_t robot = 0; robot < paths.size(); ++robot)
+    {
 
         std::cout
             << "\nRobot "
             << robot + 1
             << " path:\n";
 
-        for (const auto& point : paths[robot]) {
+        for (const auto &point : paths[robot])
+        {
 
-            if (point.size() < 5) {
+            if (point.size() < 5)
+            {
                 continue;
             }
 

@@ -1,4 +1,6 @@
 import base64
+import gc
+import queue
 import threading
 import time
 import tkinter as tk
@@ -6,19 +8,24 @@ import tkinter as tk
 import cv2 as cv
 
 import robotcontrol as rc
-
+import planner
 
 # ============================================================
 # DASHBOARD (live video + control buttons in one window)
 # ============================================================
 
-VIDEO_WIDTH = 760           # displayed video width in pixels
 VIDEO_REFRESH_MS = 40       # ~25 fps
 KEYS_ON_TEXT = "KEYS ON: W A S D / arrows drive, Space = stop"
 KEYS_OFF_TEXT = "TYPING in a box - press Enter or Esc (or click away) to drive with keys"
 PAGE_MIN_W = 1000           # below this window size the page scrolls
 PAGE_MIN_H = 640
 TELEMETRY_REFRESH_MS = 250
+STATUS_DRAIN_MS = 100
+
+# If the camera image stops changing for this long, the frame is treated
+# as stale: an overlay is drawn and all robots are stopped (once).
+CAMERA_STALE_S = 1.5
+CAMERA_WATCHDOG_STOPS_ROBOTS = True
 
 BG = "#14181f"
 PANEL = "#1c222c"
@@ -28,6 +35,21 @@ ACCENT = "#3b82f6"
 GREEN = "#22c55e"
 RED = "#ef4444"
 AMBER = "#f59e0b"
+
+# Worker threads never touch Tk. They only put messages on this queue,
+# and the main thread drains it (see drain_status below).
+status_queue = queue.Queue()
+
+
+def set_status(message, robot_id=None):
+    """Thread-safe: print and queue a status message (no Tk calls)."""
+
+    print(f"[STATUS] {'' if robot_id is None else f'R{robot_id}: '}{message}")
+    status_queue.put((robot_id, message))
+
+
+def status_for(robot_id):
+    return lambda message: set_status(message, robot_id)
 
 
 def open_control_window():
@@ -51,6 +73,7 @@ def open_control_window():
     diag_var = tk.BooleanVar(value=True)
     view_var = tk.IntVar(value=rc.DEFAULT_ROBOT_ID)   # robot shown in detail
     address_var = tk.StringVar(value="")
+    const_var = tk.BooleanVar(value=rc.CONSTANT_SPEED)
 
     use_vars = {rid: tk.BooleanVar(value=True) for rid in rc.ROBOT_IDS}
     target_vars = {
@@ -73,6 +96,7 @@ def open_control_window():
 
     busy = {rid: False for rid in rc.ROBOT_IDS}
     messages = {}               # robot_id -> latest status text
+    state = {"closing": False}
 
     # --------------------------------------------------------
     # Helpers
@@ -81,27 +105,35 @@ def open_control_window():
     def get_robot_id():
         return view_var.get()
 
-    def set_status(message, robot_id=None):
-        print(f"[STATUS] {'' if robot_id is None else f'R{robot_id}: '}{message}")
+    def drain_status():
+        """Runs on the main thread: apply queued status messages."""
 
-        def update():
-            if robot_id is None:
-                messages.clear()
-                status_var.set(message)
-            else:
-                messages[robot_id] = message
-                status_var.set("\n".join(
-                    f"Robot {rid}: {text}"
-                    for rid, text in sorted(messages.items())
-                ))
+        if state["closing"]:
+            return
+
+        changed = False
 
         try:
-            root.after(0, update)
-        except (tk.TclError, RuntimeError):
+            while True:
+                robot_id, message = status_queue.get_nowait()
+
+                if robot_id is None:
+                    messages.clear()
+                    status_var.set(message)
+                    changed = False
+                else:
+                    messages[robot_id] = message
+                    changed = True
+        except queue.Empty:
             pass
 
-    def status_for(robot_id):
-        return lambda message: set_status(message, robot_id)
+        if changed:
+            status_var.set("\n".join(
+                f"Robot {rid}: {text}"
+                for rid, text in sorted(messages.items())
+            ))
+
+        root.after(STATUS_DRAIN_MS, drain_status)
 
     def selected():
         """Ticked robots that are connected and free."""
@@ -262,14 +294,14 @@ def open_control_window():
                 target=rc.send_stop, args=(rid,), daemon=True
             ).start()
 
-    def cmd_stop():
+    def cmd_stop(message="Stop sent to all robots."):
         """Always stops EVERY robot, ticked or not."""
 
         for rid in rc.ROBOT_IDS:
             rc.cancel_navigation(rid)
 
         send_stops()
-        set_status("Stop sent to all robots.")
+        set_status(message)
 
     def cmd_ping():
         def job():
@@ -330,7 +362,7 @@ def open_control_window():
             return
 
         volts = float(status["battery_v"])
-        pct = rc.battery_percent(volts)      # 8.4 V = 100 %
+        pct = rc.battery_percent(volts)      # 6.2 V = 0 %, 8.4 V = 100 %
         low = bool(status.get("low_battery", False))
 
         if volts < 3.0:
@@ -345,7 +377,8 @@ def open_control_window():
         battery_var.set(f"🔋 {volts:.2f} V  ({pct:.0f}%)")
         battery_label.config(fg=color)
         battery_pct_var.set(
-            f"{volts:.2f} V of {rc.BATTERY_FULL_V:.1f} V  ~{pct:.0f}%"
+            f"{volts:.2f} V  (0% = {rc.BATTERY_EMPTY_V:.1f} V, "
+            f"100% = {rc.BATTERY_FULL_V:.1f} V)  ~{pct:.0f}%"
             + ("   LOW - MOTORS CUT OFF" if low else "")
         )
 
@@ -354,15 +387,27 @@ def open_control_window():
             0, 0, width * pct / 100.0, 14, fill=color, outline=""
         )
 
+    def choose_view():
+        address_var.set((rc.robot_url(get_robot_id()) or "").replace("http://", ""))
+
     def refresh_links():
         """Show what the background connection monitor knows."""
+
+        if state["closing"]:
+            return
 
         if rc.stop_event.is_set():
             return
 
         with rc.status_lock:
             urls = dict(rc.robot_urls)
-            statuses = {rid: entry[1] for rid, entry in rc.latest_status.items()}
+
+        # /status merged with the faster UDP battery telemetry
+        statuses = {}
+        for rid in rc.ROBOT_IDS:
+            merged = rc.merged_status(rid)
+            if merged:
+                statuses[rid] = merged
 
         for rid in rc.ROBOT_IDS:
             if rid in urls:
@@ -389,6 +434,12 @@ def open_control_window():
         root.after(1000, refresh_links)
 
     def close_window():
+        """Idempotent. Leaves the mainloop; cleanup happens after it."""
+
+        if state["closing"]:
+            return
+
+        state["closing"] = True
 
         for rid in rc.ROBOT_IDS:
             rc.cancel_navigation(rid)
@@ -396,7 +447,13 @@ def open_control_window():
         rc.stop_event.set()
         rc.continuous_pose_send = False
 
-        root.destroy()          # main() then stops every robot
+        # Drop the video image while the interpreter is still alive.
+        try:
+            video_label.config(image="")
+        except tk.TclError:
+            pass
+
+        root.quit()             # main() then stops every robot
 
     def submit_text(event=None):
         """Optional text console, supports the original commands."""
@@ -644,9 +701,6 @@ def open_control_window():
         label(table, title, fg=MUTED, font=("Segoe UI", 8)).grid(
             row=0, column=column, sticky="w", padx=3)
 
-    def choose_view():
-        address_var.set((rc.robot_url(get_robot_id()) or "").replace("http://", ""))
-
     for index, rid in enumerate(rc.ROBOT_IDS):
         line = 1 + index * 2
         tk.Checkbutton(
@@ -748,6 +802,19 @@ def open_control_window():
     button(row, "Quit", close_window, color="#475569").pack(
         side=tk.LEFT, expand=True, fill=tk.X, padx=(4, 0))
 
+    def toggle_const():
+        rc.set_constant_speed(const_var.get())
+        set_status(
+            "Constant speed (battery compensation) "
+            + ("ON" if const_var.get() else "OFF") + " for all robots."
+        )
+
+    tk.Checkbutton(
+        p, text="Constant speed (battery compensation)",
+        variable=const_var, command=toggle_const,
+        bg=PANEL, fg=FG, selectcolor=BG, activebackground=PANEL,
+        activeforeground=FG, font=("Segoe UI", 9)
+    ).pack(anchor="w", pady=(8, 0))
 
     # Text console (original commands still work)
     p = panel(right, "Command console")
@@ -820,13 +887,54 @@ def open_control_window():
     root.after(200, leave_text_box)
 
     # --------------------------------------------------------
-    # Live video refresh
+    # Live video refresh (with camera-freeze watchdog)
     # --------------------------------------------------------
 
     video_state = {"image": None}
     diag_state = {"t": 0.0, "result": ("info", "Starting...", [])}
+    cam_state = {
+        "fingerprint": None,
+        "changed_at": time.time(),
+        "stale": False,
+        "stopped": False,
+    }
+
+    def frame_fingerprint(frame):
+        """Cheap hash of a subsampled frame; changes with sensor noise,
+        stays identical when the camera stream is frozen."""
+
+        return hash(frame[::40, ::40].tobytes())
+
+    def update_camera_watchdog(frame):
+        now = time.time()
+        fingerprint = frame_fingerprint(frame)
+
+        if fingerprint != cam_state["fingerprint"]:
+            cam_state["fingerprint"] = fingerprint
+            cam_state["changed_at"] = now
+
+            if cam_state["stale"]:
+                set_status("Camera image is live again.")
+
+            cam_state["stale"] = False
+            cam_state["stopped"] = False
+            return
+
+        if now - cam_state["changed_at"] > CAMERA_STALE_S:
+            cam_state["stale"] = True
+
+            if (
+                CAMERA_WATCHDOG_STOPS_ROBOTS
+                and not cam_state["stopped"]
+                and any(busy.values())
+            ):
+                cam_state["stopped"] = True
+                cmd_stop("CAMERA FROZEN - all robots stopped.")
 
     def refresh_video():
+
+        if state["closing"]:
+            return
 
         if rc.stop_event.is_set():
             close_window()
@@ -837,6 +945,8 @@ def open_control_window():
             markers = dict(rc.detected_markers)
 
         if frame is not None:
+            update_camera_watchdog(frame)
+
             frame = rc.annotate_frame(frame, markers)
 
             h, w = frame.shape[:2]
@@ -860,6 +970,13 @@ def open_control_window():
                 level, text, findings = diag_state["result"]
                 frame = rc.draw_diagnostics(frame, (level, text), findings)
 
+            if cam_state["stale"]:
+                frame = frame.copy()
+                cv.putText(
+                    frame, "CAMERA FROZEN / LOST", (12, 36),
+                    cv.FONT_HERSHEY_SIMPLEX, 1.0, (0, 0, 255), 3
+                )
+
             ok, buffer = cv.imencode(
                 ".png", frame, [cv.IMWRITE_PNG_COMPRESSION, 1]
             )
@@ -874,6 +991,9 @@ def open_control_window():
         root.after(VIDEO_REFRESH_MS, refresh_video)
 
     def refresh_telemetry():
+
+        if state["closing"]:
+            return
 
         robot = rc.get_latest_pose(get_robot_id())
         try:
@@ -898,12 +1018,40 @@ def open_control_window():
 
     root.protocol("WM_DELETE_WINDOW", close_window)
 
+    drain_status()
     refresh_video()
     refresh_telemetry()
     refresh_links()
 
     root.mainloop()
 
+    # --------------------------------------------------------
+    # Shutdown: free every Tk object HERE, on the main thread,
+    # while the interpreter is still alive. This is what prevents the
+    # "Variable.__del__ ... main thread is not in main loop" errors.
+    # --------------------------------------------------------
+
+    video_state["image"] = None
+    use_vars.clear()
+    target_vars.clear()
+    pallet_vars.clear()
+    info_vars.clear()
+    info_labels.clear()
+
+    # (Rebind the names: inside a function, locals().pop() only changes a
+    # throw-away copy and would not release anything.)
+    status_var = duration_var = diag_var = view_var = address_var = None
+    robot_pose_var = goal_pose_var = link_var = busy_var = None
+    battery_var = battery_pct_var = key_hint_var = const_var = None
+
+    gc.collect()
+
+    try:
+        root.destroy()
+    except tk.TclError:
+        pass
+
+    gc.collect()
 
 
 # ============================================================
@@ -918,6 +1066,11 @@ def main():
 
     print("[SYSTEM] Robot IDs:", rc.ROBOT_IDS)
     print("[SYSTEM] Map:", rc.MAP_SIZE_MM)
+    print(f"[SYSTEM] UDP: commands -> robot port {rc.UDP_CMD_PORT}, "
+          f"telemetry <- PC port {rc.UDP_TEL_PORT} "
+          "(allow both in the Windows firewall)")
+    print(f"[SYSTEM] Constant speed {'ON' if rc.CONSTANT_SPEED else 'OFF'}, "
+          f"V_REF {rc.V_REF} V (applied on the robots, not in Python)")
     print(
         "[SYSTEM] rc.REVERSE_FRONT =", rc.REVERSE_FRONT,
         "(f/b swapped and heading turned 180 deg)" if rc.REVERSE_FRONT

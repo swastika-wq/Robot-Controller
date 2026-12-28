@@ -1,20 +1,20 @@
-#ifndef G_VALUE_WEIGHT
-#define G_VALUE_WEIGHT 1.0
-#endif
-#ifndef H_VALUE_WEIGHT
-#define H_VALUE_WEIGHT 1.0
-#endif
-#ifndef USE_HEURISTIC
-#define USE_HEURISTIC 0
-#endif
 #ifndef NODE_HH
 #define NODE_HH
 
-#include <stdlib.h>
-#include <string>
-#include <algorithm>
+// NOTE: G_VALUE_WEIGHT, H_VALUE_WEIGHT and USE_HEURISTIC are constexpr
+// constants in constants.hh. Do not #define them here or anywhere else (a
+// macro of the same name silently replaces the constant, and a different
+// default here would change USE_HEURISTIC behind your back).
+//
+// This Node class is a stand-alone A* node. The current MotionPlanner uses
+// its own lightweight SearchNode, so nothing includes this header at the
+// moment; it is kept consistent so it can be used again.
+
+#include <cmath>
+#include <cstddef>
 #include <functional>
-#include <constants.hh>
+
+#include "constants.hh"
 
 class Node
 {
@@ -34,26 +34,41 @@ public:
 /**
  * @brief Sorts the nodes by f-value for use in the priority queue
  *
+ * NOTE The weights are G_VALUE_WEIGHT / H_VALUE_WEIGHT (constants.hh); change
+ * them there if you want weighted A*.
  */
 struct OpenListNodeComparator
 {
     bool operator()(const Node *n1, const Node *n2) const
     {
-        // NOTE Weight is 100t, but can be changed if we decided to do weighted A*
-        return G_VALUE_WEIGHT * n1->g_value + H_VALUE_WEIGHT * n1->h_value > G_VALUE_WEIGHT * n2->g_value + H_VALUE_WEIGHT * n2->h_value;
+        return G_VALUE_WEIGHT * n1->g_value + H_VALUE_WEIGHT * n1->h_value >
+               G_VALUE_WEIGHT * n2->g_value + H_VALUE_WEIGHT * n2->h_value;
     }
 };
 
+namespace node_detail
+{
+    // theta and time are doubles: compare/hash them at 1 ms / 1 mrad
+    // resolution so equal nodes always hash equally.
+    inline long long quantize(double value)
+    {
+        return std::llround(value * 1000.0);
+    }
+}
+
 /**
- * @brief used as the comparator for nodes in the set
+ * @brief Equality predicate for nodes in an unordered_set (the "closed list")
  *
  */
 struct ClosedListNodeComparator
 {
     bool operator()(const Node *n1, const Node *n2) const
     {
-        // reuturn true if both nodes have the same x, y, theta, and time
-        return n1->x == n2->x && n1->y == n2->y && n1->theta == n2->theta && n1->time == n2->time;
+        // true if both nodes have the same x, y, theta, and time
+        return n1->x == n2->x &&
+               n1->y == n2->y &&
+               node_detail::quantize(n1->theta) == node_detail::quantize(n2->theta) &&
+               node_detail::quantize(n1->time) == node_detail::quantize(n2->time);
     }
 };
 
@@ -65,9 +80,19 @@ struct NodeHasher
 {
     size_t operator()(const Node *n) const
     {
-        // concat x, y, theta, and time into a string and hash it
-        std::string s = std::to_string(n->x) + std::to_string(n->y) + std::to_string(n->theta) + std::to_string(n->time);
-        return std::hash<std::string>{}(s);
+        // Combine the same quantised fields that the equality uses.
+        size_t seed = std::hash<int>{}(n->x);
+
+        auto combine = [&seed](size_t value)
+        {
+            seed ^= value + 0x9e3779b97f4a7c15ULL + (seed << 6) + (seed >> 2);
+        };
+
+        combine(std::hash<int>{}(n->y));
+        combine(std::hash<long long>{}(node_detail::quantize(n->theta)));
+        combine(std::hash<long long>{}(node_detail::quantize(n->time)));
+
+        return seed;
     }
 };
 

@@ -5,13 +5,23 @@
 
 int main()
 {
-    // Units passed into Planner are millimetres; the planner discretizes at 10 mm/cell.
-    const std::vector<std::vector<int>> map(200, std::vector<int>(150, 0));
+    // Warehouse: 90 cm x 84 cm, with 1 cm grid cells.
+    const std::vector<std::vector<int>> map(
+        90, std::vector<int>(84, 0)
+    );
 
     Planner planner(1);
+
     planner.set_map(map);
-    planner.set_robot_poses({{500, 500, 0}});
-    planner.set_pallet_and_goal_poses({{1000, 1000, 0, 1500, 1000, 0}});
+
+    // Coordinates are in centimetres.
+    planner.set_robot_poses({
+        {20.0, 20.0, 0.0}
+    });
+
+    planner.set_goal_poses({
+        {70.0, 60.0, 0.0}
+    });
 
     const int result = planner.plan();
     const auto paths = planner.get_paths();
@@ -21,6 +31,8 @@ int main()
         return 1;
     }
 
-    std::cout << "Planner smoke test passed; waypoints=" << paths.front().size() << '\n';
+    std::cout << "Planner smoke test passed; waypoints="
+              << paths.front().size() << '\n';
+
     return 0;
 }

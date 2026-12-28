@@ -8,7 +8,7 @@
                 "${workspaceFolder}/include",
                 "${workspaceFolder}/src",
                 "${workspaceFolder}/.venv/Lib/site-packages/pybind11/include",
-                "C:/Users/DELL/AppData/Local/Programs/Python/Python312/Include"
+                "C:/Python312/Include"
             ],
             "defines": [
                 "NOMINMAX"

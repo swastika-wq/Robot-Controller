@@ -1,12 +1,24 @@
+"""
+One-shot sandbox vision: find the four corner markers, flatten the camera
+image into a top-down view of the sandbox and read the poses of the robot,
+goal and pallet markers from it.
+
+Conventions (the same as robotcontrol.py and the C++ planner):
+  * the flattened image has 1 pixel = 1 mm, so positions are in MILLIMETRES
+    (robotcontrol.py works in centimetres: divide by 10);
+  * the origin is the top-left sandbox corner, X to the right, Y DOWNWARD;
+    every position returned here has the image buffer already subtracted;
+  * the heading is in radians, measured CLOCKWISE on screen: atan2(dy, dx) of
+    the marker's top edge in that y-down frame (0 = marker upright).
+
+The detector below is deliberately more tolerant (and slower) than the one
+in robotcontrol.py, which has to keep up with the live camera.
+"""
+
 import math
 import cv2 as cv
 import numpy as np
-import os
-import time
 import constants
-from constants import debugPrint
-
-debug = True
 
 
 class CV_Fiducial:
@@ -19,29 +31,53 @@ class CV_Fiducial:
         self.sandbox_width_mm = None
 
 
-    def cv_fiducial_getGoalPositionsByID(self):
+    def _sandbox_geometry(self):
+        """(width_mm, height_mm, buffer_width_mm, buffer_height_mm)."""
+
+        width = int(
+            self.sandbox_width_mm
+            if self.sandbox_width_mm is not None
+            else constants.CV_SANDBOX_WIDTH
+        )
+
+        height = int(
+            self.sandbox_height_mm
+            if self.sandbox_height_mm is not None
+            else constants.CV_SANDBOX_HEIGHT
+        )
+
+        buffer_width = int(
+            width * constants.CV_SANDBOX_IMAGE_BUFFER_PERCENT / 2
+        )
+
+        buffer_height = int(
+            height * constants.CV_SANDBOX_IMAGE_BUFFER_PERCENT / 2
+        )
+
+        return width, height, buffer_width, buffer_height
+
+    @staticmethod
+    def _marker_center_and_heading(corner_pts):
         """
-        Return goal poses mapped to their actual ArUco marker IDs.
-        Missing markers are excluded without shifting other IDs.
+        Centre (mean of the four corners) and heading of a marker given its
+        corners [topLeft, topRight, bottomRight, bottomLeft] in image
+        coordinates (y down). Heading = atan2 of the top edge: clockwise
+        positive, the same convention as robotcontrol.py and the planner.
         """
 
-        goal_positions = {}
+        corner_pts = np.asarray(corner_pts, dtype=float).reshape(4, 2)
 
-        for marker_id in constants.GOAL_FIDUCIALS:
+        center_x = float(corner_pts[:, 0].mean())
+        center_y = float(corner_pts[:, 1].mean())
 
-            marker_data = self.cv_fiducial_markerDict.get(marker_id)
+        top_left, top_right = corner_pts[0], corner_pts[1]
 
-            if marker_data is None:
-                continue
+        heading = math.atan2(
+            top_right[1] - top_left[1],
+            top_right[0] - top_left[0]
+        )
 
-            goal_positions[int(marker_id)] = (
-                float(marker_data[0]),
-                float(marker_data[1]),
-                float(marker_data[6])
-            )
-
-        return goal_positions
-
+        return center_x, center_y, heading
 
     def _build_aruco_detector(self):
         arucoDict = cv.aruco.getPredefinedDictionary(cv.aruco.DICT_4X4_50)
@@ -93,15 +129,13 @@ class CV_Fiducial:
             fiducial_ids = fiducial_ids.flatten()
             for (marker_corner, fiducial_id) in zip(corner_list, fiducial_ids):
                 corner_pts = marker_corner.reshape((4, 2))
+                centerX, centerY, _ = self._marker_center_and_heading(corner_pts)
                 (topLeft, topRight, bottomRight, bottomLeft) = corner_pts
 
                 topRight = (int(topRight[0]), int(topRight[1]))
                 bottomRight = (int(bottomRight[0]), int(bottomRight[1]))
                 bottomLeft = (int(bottomLeft[0]), int(bottomLeft[1]))
                 topLeft = (int(topLeft[0]), int(topLeft[1]))
-
-                centerX = int((topLeft[0] + bottomRight[0]) / 2.0)
-                centerY = int((topLeft[1] + bottomRight[1]) / 2.0)
 
                 rvec = None
                 tvec = None
@@ -144,7 +178,8 @@ class CV_Fiducial:
 
         if constants.CV_DEBUG and image_frame_annotated is not None:
             for fiducial_id in self.cv_fiducial_cornerMarkerDict.keys():
-                cv.circle(image_frame_annotated, self.cv_fiducial_cornerMarkerDict[fiducial_id][0:2], 4, (0, 0, 255), -1)
+                center = self.cv_fiducial_cornerMarkerDict[fiducial_id][0:2]
+                cv.circle(image_frame_annotated, (int(center[0]), int(center[1])), 4, (0, 0, 255), -1)
             cv.imshow("Corner Pose", image_frame_annotated)
             cv.waitKey(0)
 
@@ -157,16 +192,18 @@ class CV_Fiducial:
         corner_list, fiducial_ids, _ = arucoDetector.detectMarkers(sandbox_image)
 
         detected_in_sandbox = [] if fiducial_ids is None else sorted(int(i) for i in fiducial_ids.flatten())
-        print("IDs detected inside flattened sandbox:", detected_in_sandbox)
+        if constants.CV_DEBUG:      # per-frame output only when debugging
+            print("IDs detected inside flattened sandbox:", detected_in_sandbox)
 
-        if not any(rid in detected_in_sandbox for rid in constants.ROBOT_FIDUCIALS):
-            cv.imwrite("debug_sandbox_warped.jpg", sandbox_image)
-            print("Saved debug_sandbox_warped.jpg — open this image to inspect the warped field.")
+            if not any(rid in detected_in_sandbox for rid in constants.ROBOT_FIDUCIALS):
+                cv.imwrite("debug_sandbox_warped.jpg", sandbox_image)
+                print("Saved debug_sandbox_warped.jpg")
 
         if len(corner_list) > 0:
             fiducial_ids = fiducial_ids.flatten()
             for (marker_corner, fiducial_id) in zip(corner_list, fiducial_ids):
                 corner_pts = marker_corner.reshape((4, 2))
+                centerX, centerY, orientation = self._marker_center_and_heading(corner_pts)
                 (topLeft, topRight, bottomRight, bottomLeft) = corner_pts
 
                 topRight = (int(topRight[0]), int(topRight[1]))
@@ -174,21 +211,15 @@ class CV_Fiducial:
                 bottomLeft = (int(bottomLeft[0]), int(bottomLeft[1]))
                 topLeft = (int(topLeft[0]), int(topLeft[1]))
 
-                centerX = int((topLeft[0] + bottomRight[0]) / 2.0)
-                centerY = int((topLeft[1] + bottomRight[1]) / 2.0)
-
-                orientation = math.atan2(topLeft[1] - bottomLeft[1], topLeft[0] - bottomLeft[0])
-                orientation += math.pi / 2
-                orientation = math.atan2(math.sin(orientation), math.cos(orientation))
-                orientation = orientation * -1
-
+                # Shift the marker centre to the centre of the physical object
+                # by the configured offset, BACKWARDS along the heading (y down).
                 if fiducial_id in constants.PALLET_FIDUCIALS:
                     centerX = centerX - (constants.CV_PALLET_CENTER_OFFSET * math.cos(orientation))
-                    centerY = centerY + (constants.CV_PALLET_CENTER_OFFSET * math.sin(orientation))
+                    centerY = centerY - (constants.CV_PALLET_CENTER_OFFSET * math.sin(orientation))
 
                 if fiducial_id in constants.GOAL_FIDUCIALS:
                     centerX = centerX - (constants.CV_GOAL_CENTER_OFFSET * math.cos(orientation))
-                    centerY = centerY + (constants.CV_GOAL_CENTER_OFFSET * math.sin(orientation))
+                    centerY = centerY - (constants.CV_GOAL_CENTER_OFFSET * math.sin(orientation))
 
                 self.cv_fiducial_markerDict[fiducial_id] = (
                     centerX, centerY, topLeft, topRight, bottomRight, bottomLeft, orientation
@@ -233,24 +264,7 @@ class CV_Fiducial:
 
     
     def cv_fiducial_flattenSandboxImage(self, image_frame):
-        width = int(
-            self.sandbox_width_mm
-            if self.sandbox_width_mm is not None
-            else constants.CV_SANDBOX_WIDTH
-        )
-
-        height = int(
-            self.sandbox_height_mm
-            if self.sandbox_height_mm is not None
-            else constants.CV_SANDBOX_HEIGHT
-        )
-
-        buffer_width = int(
-            width * constants.CV_SANDBOX_IMAGE_BUFFER_PERCENT / 2
-        )
-        buffer_height = int(
-            height * constants.CV_SANDBOX_IMAGE_BUFFER_PERCENT / 2
-        )
+        width, height, buffer_width, buffer_height = self._sandbox_geometry()
 
         destination_corners = np.array([
             [buffer_width, buffer_height],
@@ -288,28 +302,12 @@ class CV_Fiducial:
 
 
     def cv_fiducial_getGoalPositions(self):
+        """Goal poses [x_mm, y_mm, theta_rad] (no IDs; use ...ByID for those)."""
+
         goalFiducialIDs = constants.GOAL_FIDUCIALS
         foundGoalFiducialPoses = []
 
-        width = int(
-            self.sandbox_width_mm
-            if self.sandbox_width_mm is not None
-            else constants.CV_SANDBOX_WIDTH
-        )
-
-        height = int(
-            self.sandbox_height_mm
-            if self.sandbox_height_mm is not None
-            else constants.CV_SANDBOX_HEIGHT
-        )
-
-        buffer_width = int(
-            width * constants.CV_SANDBOX_IMAGE_BUFFER_PERCENT / 2
-        )
-
-        buffer_height = int(
-            height * constants.CV_SANDBOX_IMAGE_BUFFER_PERCENT / 2
-        )
+        _, _, buffer_width, buffer_height = self._sandbox_geometry()
 
         for fiducialID in goalFiducialIDs:
             if fiducialID in self.cv_fiducial_markerDict:
@@ -329,27 +327,14 @@ class CV_Fiducial:
 
 
     def cv_fiducial_getGoalPositionsByID(self):
+        """
+        Goal poses (x_mm, y_mm, theta_rad) keyed by their ArUco marker ID.
+        Missing markers are left out without shifting the other IDs.
+        """
+
         goal_positions = {}
 
-        width = int(
-            self.sandbox_width_mm
-            if self.sandbox_width_mm is not None
-            else constants.CV_SANDBOX_WIDTH
-        )
-
-        height = int(
-            self.sandbox_height_mm
-            if self.sandbox_height_mm is not None
-            else constants.CV_SANDBOX_HEIGHT
-        )
-
-        buffer_width = int(
-            width * constants.CV_SANDBOX_IMAGE_BUFFER_PERCENT / 2
-        )
-
-        buffer_height = int(
-            height * constants.CV_SANDBOX_IMAGE_BUFFER_PERCENT / 2
-        )
+        _, _, buffer_width, buffer_height = self._sandbox_geometry()
 
         for marker_id in constants.GOAL_FIDUCIALS:
             marker = self.cv_fiducial_markerDict.get(marker_id)
@@ -371,42 +356,61 @@ class CV_Fiducial:
 
 
     def cv_fiducial_getPalletPositions(self):
+        """
+        Pallet poses [x_mm, y_mm, theta_rad], in the same sandbox frame as the
+        robot and goal poses (image buffer subtracted).
+        """
+
         palletFiducialIDs = constants.PALLET_FIDUCIALS
-        foundPalletFiducialIDs = []
+        foundPalletPoses = []
+
+        _, _, buffer_width, buffer_height = self._sandbox_geometry()
 
         for fiducialID in palletFiducialIDs:
-            if fiducialID in self.cv_fiducial_markerDict.keys():
-                pose = list(self.cv_fiducial_markerDict[fiducialID][0:2]) + [self.cv_fiducial_markerDict[fiducialID][6]]
-                foundPalletFiducialIDs.append(pose)
+            marker = self.cv_fiducial_markerDict.get(fiducialID)
 
-        return foundPalletFiducialIDs
+            if marker is None:
+                continue
+
+            foundPalletPoses.append([
+                float(marker[0]) - buffer_width,
+                float(marker[1]) - buffer_height,
+                float(marker[6])
+            ])
+
+        return foundPalletPoses
+
+    def cv_fiducial_getPalletPositionsByID(self):
+        """Pallet poses (x_mm, y_mm, theta_rad) keyed by marker ID."""
+
+        pallet_positions = {}
+
+        _, _, buffer_width, buffer_height = self._sandbox_geometry()
+
+        for fiducialID in constants.PALLET_FIDUCIALS:
+            marker = self.cv_fiducial_markerDict.get(fiducialID)
+
+            if marker is None:
+                continue
+
+            pallet_positions[int(fiducialID)] = (
+                float(marker[0]) - buffer_width,
+                float(marker[1]) - buffer_height,
+                float(marker[6])
+            )
+
+        return pallet_positions
 
  
     def cv_fiducial_getRobotPositions(self):
+        """Robot poses [x_mm, y_mm, theta_rad] and the matching marker IDs."""
+
         robotFiducialIDs = constants.ROBOT_FIDUCIALS
 
         foundRobotFiducialPoses = []
         foundRobotFiducialIds = []
 
-        width = int(
-            self.sandbox_width_mm
-            if self.sandbox_width_mm is not None
-            else constants.CV_SANDBOX_WIDTH
-        )
-
-        height = int(
-            self.sandbox_height_mm
-            if self.sandbox_height_mm is not None
-            else constants.CV_SANDBOX_HEIGHT
-        )
-
-        buffer_width = int(
-            width * constants.CV_SANDBOX_IMAGE_BUFFER_PERCENT / 2
-        )
-
-        buffer_height = int(
-            height * constants.CV_SANDBOX_IMAGE_BUFFER_PERCENT / 2
-        )
+        _, _, buffer_width, buffer_height = self._sandbox_geometry()
 
         for fiducialID in robotFiducialIDs:
             if fiducialID in self.cv_fiducial_markerDict:
